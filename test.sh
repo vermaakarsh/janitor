@@ -511,6 +511,33 @@ awk '
 [ ! -s "$T/scan-errors" ] || { echo "FAIL, scan complains:"; cat "$T/scan-errors"; bad=1; }
 grep -q '• jetbrains ' "$T/scan" && grep -q "found	jetbrains	.*	6 items" "$T/copy/.local/state/janitor/audit.tsv" || { echo "FAIL, scan does not count the old JetBrains folders"; bad=1; }
 grep -q '• android-studio' "$T/scan" || { echo "FAIL, scan leaves out Android Studio"; bad=1; }
+# ---- a dry run: every area once, a headline that is the sum of its lines, and what stays apart from it
+HOME="$T/copy" "$J" clean --dry-run >"$T/once" 2>&1
+grep -E '^  [•◦] ' "$T/once" | awk '{print $2}' | sort | uniq -d | grep . && { echo "FAIL, the dry run shows an area twice"; bad=1; }
+for area in uv docker-cache rust jetbrains installer-files; do [ "$(grep -cE "^( *[•◦] )?$area " "$T/once")" = 1 ] || { echo "FAIL, not once in the dry run: $area"; bad=1; }; done
+awk '
+  function mb(size, unit) { return unit == "GB" ? size * 1000 : size }
+  function near(a, b) { return a - b <= 200 && b - a <= 200 }
+  /^Would go/ { sure = mb($3, $4); for (i = 5; i <= NF; i++) if ($i == "to") most = mb($(i + 1), $(i + 2)); over = 1; next }
+  /^  [•◦] / && !over { if ($3 == "<") limits += mb($4, $5); else sum += mb($3, $4) }
+  END { if (!over) print "FAIL, no headline"; if (!near(sum, sure)) print "FAIL, the lines are " sum " MB, the headline says " sure
+    if (!limits || !near(limits, most)) print "FAIL, the limits are " limits " MB, the headline says " most }' "$T/once" >"$T/sums"
+cat "$T/sums"; [ ! -s "$T/sums" ] || bad=1
+grep -q "decided by uv.* and Docker$" "$T/once" || { echo "FAIL, does not say who decides"; bad=1; }
+HOME="$T/copy" "$J" clean --dry-run python >"$T/few"; grep -q "and [0-9]* more, together .*: janitor list python" "$T/few" || { echo "FAIL, a long list is not cut"; bad=1; }
+[ "$(grep -cE ' [KMG]B   ~/' "$T/few")" = 5 ] || { echo "FAIL, not the five largest"; bad=1; }
+HOME="$T/copy" "$J" list python >"$T/small"; grep -qE '^ +[0-9]+ KB   ~/' "$T/small" || { echo "FAIL, small folders have no size in KB"; bad=1; }
+# An open app: its caches are not among what goes.
+(cd "$T" && exec -a "$T/Windsurf.app/Contents/MacOS/Electron" sleep 60) >/dev/null 2>&1 & open=$!; disown "$open"; sleep 1
+HOME="$T/copy" "$J" clean --dry-run windsurf rust >"$T/stays"; kill "$open"
+sed '/^Stays for now/,$d' "$T/stays" | grep -q windsurf && { echo "FAIL, what waits for an app is among what goes"; bad=1; }
+sed -n '/^Stays for now/,$p' "$T/stays" | grep -q "windsurf .*quit Windsurf first" || { echo "FAIL, does not say what stays, and why"; bad=1; }
+# Docker images go only by name, so they are not in the column of what a plain clean covers.
+grep -qE '^  2\. Containers +- +< 2\.5 GB +< 1\.5 GB$' "$T/scan" || { echo "FAIL, wrong columns: $(grep '^  2\. Containers' "$T/scan")"; bad=1; }
+# A new home: no empty headings. The bar is made of characters that can be copied.
+mkdir "$T/new"; HOME="$T/new" "$J" scan 2>/dev/null | grep -E '^(Excluded|Kept|[0-9]+\. (Git|IDEs|Browsers))' && { echo "FAIL, empty headings"; bad=1; }
+env -u NO_COLOR HOME="$T/new" TERM=xterm-256color COLORTERM=truecolor script -q /dev/null "$J" scan </dev/null >"$T/bar"
+grep -q '█████' "$T/bar" && ! grep -q "$esc\[48;5" "$T/bar" || { echo "FAIL, the storage bar cannot be copied"; bad=1; }
 (cd "$T/copy" && find . | grep -v '^./.local/state' | sort) | diff <(grep -v '^./.local/state' "$T/before") - || { echo "FAIL, scan changed something"; bad=1; }
 gone "$G/wt-ok"
 
@@ -556,8 +583,37 @@ for name in foo foo-sub foo-bar two-words two-words-x caf- cafe- -- ---; do grep
 for name in foo foo-sub foo-bar two-words two-words-x caf- cafe- -- ---; do kept "$K/$q-$name"; done
 kept "$K/$(echo "$q-$long" | cut -c1-200)-1a2b3c"
 for name in food fo two cafx plain; do gone "$K/$q-$name"; done
+# Its work files too.
+mkdir -p "$C/$q-foo/s1" "$C/$q-foo-sub/s1" "$C/$q-food/s1" "$C/$q-caf-/s1"; find "$C" -mindepth 1 -exec touch -h -t 202001010000 {} +
+"$J" list agent-temp >"$T/work" 2>&1; grep -q -- "$q-food/s1" "$T/work" && ! grep -qE -- "$q-(foo|foo-sub|caf-)/" "$T/work" || { echo "FAIL, wrong work files offered:"; cat "$T/work"; bad=1; }
+"$J" clean --yes agent-temp >/dev/null; kept "$C/$q-foo/s1"; kept "$C/$q-foo-sub/s1"; kept "$C/$q-caf-/s1"; gone "$C/$q-food/s1"
 "$J" include "$Q/foo" >/dev/null; "$J" clean --yes agent-caches >/dev/null
 gone "$K/$q-foo"; gone "$K/$q-foo-bar"; kept "$K/$q-two-words"
+# ---- security tools: nothing of theirs goes, in any area; a likeness in the middle of a word is none
+mkdir -p "$L/Caches/"{com.drata.agent.ShipIt,drata-agent-updater,nordpass-updater,com.crowdstrike.falcon.App.ShipIt,Acme-VPN-updater,com.dratatouille.ShipIt,kitchensanta-updater,lulubelle-updater,acmepwm-updater,io.tailscale.ipn.macsys} "$L/Application Support/Caches/jumpcloud-updater"
+mkfile 11m "$L/Caches/io.tailscale.ipn.macsys/x"; mkdir -p "$HOME/Applications/Tailscale.app"
+touch "$D/Tailscale-1.2.3-macos.pkg"; find "$L/Caches" "$L/Application Support/Caches" "$D/Tailscale-1.2.3-macos.pkg" -exec touch -h -t 202001010000 {} +; touch "$HOME/Applications/Tailscale.app"
+"$J" list updaters >"$T/updaters"; "$J" list security-tools >"$T/security"
+for name in com.dratatouille.ShipIt kitchensanta-updater lulubelle-updater; do grep -q "/$name\$" "$T/updaters" || { echo "FAIL, takes $name for a security tool"; bad=1; }; done
+for name in acmepwm-updater com.drata.agent.ShipIt drata-agent-updater nordpass-updater com.crowdstrike.falcon.App.ShipIt Acme-VPN-updater jumpcloud-updater io.tailscale.ipn.macsys Tailscale-1.2.3-macos.pkg; do
+  grep -q "/$name\$" "$T/security" || { echo "FAIL, not among the security tools: $name"; bad=1; }
+done
+"$J" scan >"$T/scan3" 2>/dev/null; grep -q '◆ security-tools ' "$T/scan3" || { echo "FAIL, the scan does not show the security tools"; bad=1; }
+"$J" clean --yes updaters app-caches installer-files >"$T/cleaned"
+kept "$L/Caches/drata-agent-updater"; kept "$L/Caches/com.drata.agent.ShipIt"; kept "$L/Caches/nordpass-updater"; kept "$L/Caches/com.crowdstrike.falcon.App.ShipIt"; kept "$L/Caches/Acme-VPN-updater"
+kept "$L/Application Support/Caches/jumpcloud-updater"; kept "$L/Caches/io.tailscale.ipn.macsys/x"; kept "$D/Tailscale-1.2.3-macos.pkg"
+gone "$L/Caches/com.dratatouille.ShipIt"; gone "$L/Caches/kitchensanta-updater"; gone "$L/Caches/lulubelle-updater"
+"$J" help security-tools | grep -q "CrowdStrike" || { echo "FAIL, help does not name the security tools"; bad=1; }
+
+# ---- likely duplicates: same name and size, in different places; only shown
+U="$HOME/Movies/d"; mkdir -p "$U/a" "$U/b" "$U/c" "$D/private/d"
+mkfile 3m "$U/a/twin model.bin" "$U/b/twin model.bin" "$U/a/other.bin" "$U/a/linked.bin" "$D/private/d/twin model.bin"; mkfile 4m "$U/b/other.bin"; ln "$U/a/linked.bin" "$U/b/linked.bin"; ln -s "$U/a/other.bin" "$U/c/other.bin"
+JANITOR_BIG_MB=2 "$J" list duplicates >"$T/twins"
+[ "$(grep -c '◆' "$T/twins")" = 1 ] && grep -q '◆ 2 copies .* twin model.bin$' "$T/twins" && grep -q 'Movies/d/b/twin model.bin$' "$T/twins" || { echo "FAIL, wrong duplicates:"; cat "$T/twins"; bad=1; }
+grep -q private "$T/twins" && { echo "FAIL, duplicates in an excluded folder"; bad=1; }
+JANITOR_BIG_MB=2 "$J" scan 2>/dev/null >"$T/scan4"; grep -q "^Likely duplicates  *4 MB" "$T/scan4" || { echo "FAIL, the scan shows no duplicates"; bad=1; }
+"$J" clean --yes duplicates >/dev/null 2>&1; [ $? = 2 ] || { echo "FAIL, clean takes duplicates"; bad=1; }; kept "$U/a/twin model.bin"; kept "$U/b/twin model.bin"
+
 # ---- the broom: only on a screen
 "$J" help | grep -q "🧹" && { echo "FAIL, a broom in a file"; bad=1; }
 grep -q "🧹" "$T/scan" && { echo "FAIL, a broom in a file"; bad=1; }

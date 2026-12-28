@@ -23,8 +23,8 @@ brew tap vermaakarsh/janitor https://github.com/vermaakarsh/janitor
 brew install vermaakarsh/janitor/janitor
 ```
 
-The full name in the second line tells Homebrew to trust this one recipe. Later, for a new version:
-`brew update && brew upgrade janitor`.
+Homebrew asks once whether you trust this recipe: answer `y`. Let the installation finish before you type the first
+janitor command, or that question swallows it. Later, for a new version: `brew update && brew upgrade janitor`.
 
 Or without Homebrew, for a folder that is in your `PATH`:
 
@@ -40,7 +40,7 @@ with `sudo`; it refuses.
 
 ```sh
 janitor scan                       # 1. look; deletes nothing
-janitor clean --dry-run python     # 2. every folder that one small area would clear; deletes nothing
+janitor clean --dry-run python     # 2. what one small area would clear; deletes nothing
 janitor clean python               # 3. clear it, after a question and a last yes
 janitor log 1                      # 4. what went
 ```
@@ -55,7 +55,7 @@ janitor scan                  # show what can go, in all areas; deletes nothing
 janitor list cursor           # every folder of an area or a group; a number works too: janitor list 4
 janitor clean                 # go through the safe areas; asks before each one
 janitor clean git cursor      # only these groups or areas; a number works too: janitor clean 4
-janitor clean --dry-run       # every folder that would go; deletes nothing
+janitor clean --dry-run       # what would go, with the largest folders; deletes nothing
 janitor storage               # what fills the disk, with the totals that macOS shows
 janitor agents                # the coding agents on this Mac and all they store, chats too
 janitor "run daily at 9 PM"   # look every evening and ask in a window
@@ -107,12 +107,19 @@ Packages (`node_modules`, `.venv`) go only if a lock file says what to install. 
 changed in them by hand does not come back.
 `janitor list worktrees` also shows the checkouts that stay, and why.
 
+**Not your security tools.** Updates, caches, logs and installers of security, device management, VPN, password and
+backup tools stay, because a company may manage them. A scan shows them as one line, `security-tools`;
+`janitor list security-tools` shows the folders, `janitor help security-tools` the names. In doubt they stay, too: any
+such folder with VPN, password or antivirus in its name. For another tool use `janitor exclude FOLDER`. What you put
+into the Trash yourself is not looked through.
+
 Never deleted: Docker volumes, chats, memories, settings and logins of agents, AI models, screenshots,
 and your files. Large files are shown, so that you can decide.
 
 ## Before anything goes
 
-`janitor clean` shows each area with its largest folders and asks: yes, no, all safe ones, or quit.
+`janitor clean` shows each area with its largest folders and asks: yes, no, all safe ones, or quit. All folders of
+an area: `janitor list NAME`.
 Then it shows one summary: what goes, how much, how old it is, and how it comes back. Only a last yes
 deletes. `--yes` skips the questions, for scripts; a group then means its safe areas only.
 
@@ -137,8 +144,8 @@ Sizes count 1 GB as 1000 MB, like macOS does. A size with `<` is an upper limit:
 how much of it goes.
 
 A scan ends with two summaries: the storage bar for the whole disk, and *Can be cleaned*, which shows
-from which group the space comes. Its columns are safe, unclear, and at most (the sizes with `<`);
-together they are the size in the title of the group. `janitor help scan` explains the marks,
+from which group the space comes. Its columns are safe, unclear, and at most: safe too, but uv, Homebrew or Docker
+decide how much of it goes. Together they are the size in the title of the group. Groups that hold nothing are left out. `janitor help scan` explains the marks,
 `janitor list NAME` shows the folders behind a line, and `janitor list large` all large files.
 
 `janitor storage` and the bar in a scan use the totals of System Settings. macOS counts *purgeable* space
@@ -176,9 +183,21 @@ janitor exclude                    # the list
 janitor include ~/Documents/work   # off the list again
 ```
 
-Git worktrees of an excluded repository are left alone too, wherever they are, and so are the logs that
-Claude Code keeps for a project in an excluded folder. Their names do not tell `foo bar`, `foo/bar` and `foo-bar`
+Git worktrees of an excluded repository are left alone too, wherever they are, and so are the logs
+and old work files that Claude Code keeps for a project in an excluded folder. Their names do not tell `foo bar`, `foo/bar` and `foo-bar`
 apart, so when you exclude `foo`, the logs of a neighbour `foo-bar` stay as well.
+
+## Likely duplicates
+
+A scan also shows large files that have the same name and exactly the same size in different places, such as an AI
+model in two projects. `janitor list duplicates` shows all of them. janitor never deletes them: you decide which copy
+you need. It says *likely* because it does not compare the contents. To do that yourself:
+
+```sh
+shasum -a 256 ~/project-a/model.gguf ~/project-b/model.gguf     # the same long number twice: the same file
+```
+
+Copies made in the Finder can share their space on the disk. Then deleting one frees less than its size, or nothing.
 
 ## The log
 
