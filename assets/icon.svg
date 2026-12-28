@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="A broom sweeping dust from a stage">
+  <clipPath id="tile"><rect x="4" y="4" width="120" height="120" rx="26"/></clipPath>
+  <g clip-path="url(#tile)">
+    <rect width="128" height="128" fill="#27335c"/>
+    <path d="M50 0h34l30 96H18z" fill="#fff" opacity=".13"/>
+    <path d="M0 0h30c0 38-7 62-22 96H0z" fill="#d6453d"/>
+    <path d="M128 0H98c0 38 7 62 22 96h8z" fill="#d6453d"/>
+    <path d="M0 94h128v34H0z" fill="#c98544"/>
+    <path d="M0 110h128v18H0z" fill="#8f5526"/>
+    <path d="M91 20 68 68" stroke="#f6e3bd" stroke-width="8" stroke-linecap="round"/>
+    <path d="m59 60 20 10-5 10-20-10z" fill="#e8edf7"/>
+    <path d="m54 70 20 10c-1 9-2 15-1 21H37c8-8 13-18 17-31z" fill="#ffc533"/>
+    <path d="m58 79-9 21m17-17-5 17" stroke="#c98a10" stroke-width="3" stroke-linecap="round"/>
+    <g fill="#fff"><circle cx="30" cy="97" r="4.500"/><circle cx="20" cy="88" r="3.500"/><circle cx="31" cy="82" r="2.500"/></g>
+  </g>
+</svg>

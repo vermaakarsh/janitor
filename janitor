@@ -1,0 +1,2733 @@
+#!/bin/bash -p
+# janitor: find and clear what coding tools and agents leave behind on this Mac.
+# -p: take no functions and no start-up file from the environment.
+set -u
+VERSION=0.7.0
+
+stop() { echo "janitor: $1" >&2; exit "${2:-1}"; }
+[ "$(/usr/bin/id -u)" != 0 ] || stop "do not run me with sudo: I only clear what is yours"
+[ -d "${HOME:-}" ] || stop "there is no home folder"
+# Without symlinks, as the system reports the folders of running programs.
+case "$0" in /*) ME="$0" ;; *) ME="$(cd -- "$(/usr/bin/dirname -- "$0")" && pwd)/${0##*/}" ;; esac
+HOME=$(cd -- "$HOME" && pwd -P) && [ "$HOME" != / ] || stop "there is no home folder"
+umask 077
+
+# Use the tools that come with macOS. GNU versions of the same name, common in developers' PATH,
+# read some options differently, and that must not decide what is deleted.
+for tool in awk basename cat chmod cut date df dirname find grep head id ls mkdir mktemp mv paste ps \
+  readlink rm sed sort stat tail tr uniq wc xargs lsof plutil unzip hdiutil mdfind iconv; do
+  for dir in /bin /usr/bin /usr/sbin; do
+    [ -x "$dir/$tool" ] || continue
+    eval "$tool() { $dir/$tool \"\$@\"; }"
+    break
+  done
+done
+# Other tools come from PATH, but never from the current folder.
+PATH=$(echo "$PATH" | tr ':' '\n' | grep '^/' | paste -sd: -)
+export HOME PATH
+
+# A downloaded project can name programs in its git settings that git then starts. Asking git about a
+# project must not start anything, reach the network, or look at another repository than the one meant.
+unset CDPATH GREP_OPTIONS GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_COMMON_DIR GIT_NAMESPACE \
+  GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CEILING_DIRECTORIES GIT_CONFIG_PARAMETERS GIT_CONFIG GIT_EXTERNAL_DIFF
+export GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=none \
+  GIT_PAGER=cat GIT_EDITOR=true GIT_SEQUENCE_EDITOR=true
+export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0=false \
+  GIT_CONFIG_KEY_1=core.hooksPath GIT_CONFIG_VALUE_1=/dev/null
+
+# Without this, lsof writes "caf\xc3\xa9" for a folder that find calls by its name, and it would not count as in use.
+case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in *UTF-8 | *utf8 | *UTF8 | *utf-8) ;; *) export LC_ALL=en_US.UTF-8 ;; esac
+
+GIT=$(command -v git) || GIT=/usr/bin/git
+# A project can hold a file that never ends. After a minute git stops, and what it was asked about stays.
+LIMIT=(/usr/bin/perl -e 'alarm shift; exec @ARGV or exit 127' 60)
+git() { "${LIMIT[@]}" "$GIT" --no-pager "$@"; }
+
+number() { # number NAME VALUE LEAST: settings from the environment
+  case "$2" in '' | *[!0-9]* | ?????*) stop "$1 must be a whole number, not '$(plain "$2")'" 2 ;; esac
+  [ "$((10#$2))" -ge "$3" ] || stop "$1 must be at least $3" 2
+  echo "$((10#$2))"
+}
+plain() { # a name that is safe to show: control characters and those that turn the text around could lie to you
+  local LC_ALL=C text="$1"
+  text=${text//[[:cntrl:]]/?}
+  text=${text//$'\xc2'[$'\x80'-$'\x9f']/?}
+  text=${text//$'\xe2\x80'[$'\x8b'-$'\x8f'$'\xa8'-$'\xae']/?}
+  printf '%s\n' "${text//$'\xe2\x81'[$'\xa0'-$'\xaf']/?}"
+}
+DAYS=$(number JANITOR_DAYS "${JANITOR_DAYS:-3}" 1) || exit
+IDLE_DAYS=$(number JANITOR_IDLE_DAYS "${JANITOR_IDLE_DAYS:-30}" 7) || exit
+BIG_MB=$(number JANITOR_BIG_MB "${JANITOR_BIG_MB:-200}" 1) || exit
+AGENT_TMP=${JANITOR_AGENT_TMP:-/private/tmp/claude-$(id -u)}
+case "$AGENT_TMP" in /*/claude-*) ;; *) stop "JANITOR_AGENT_TMP must end in claude-..." 2 ;; esac
+STATE="$HOME/.local/state/janitor"
+AUDIT="$STATE/audit.tsv"
+EXCLUDE="$HOME/.config/janitor/exclude"
+LIB="$HOME/Library"
+APPS="$LIB/Application Support"
+CARGO="${CARGO_HOME:-$HOME/.cargo}"
+LABEL=local.janitor
+PLIST="$LIB/LaunchAgents/$LABEL.plist"
+
+# group|area|mark|what it is|which of it goes|how it comes back
+# A plain "clean" offers "+". It leaves "*" alone until you name it.
+# which: days, idle = unchanged for so long; made = made before that; any = whatever its age; tool = the tool decides
+AREAS="packages|uv|+|packages in the uv cache|tool|uv downloads what it misses
+packages|pip|+|pip downloads|any|downloaded again
+packages|npm|+|npm downloads and node-gyp headers|any|downloaded again
+packages|npx|+|packages npx downloaded to run once|days|downloaded again
+packages|cargo|+|downloaded Rust crates and their sources|any|downloaded again
+packages|go|+|Go build cache and downloaded modules|any|built and downloaded again
+packages|homebrew|+|Homebrew downloads and old versions|tool|downloaded again
+containers|docker-cache|+|Docker build cache|tool|built again
+containers|docker-images|*|images no container uses|made|pulled again; one you built needs its Dockerfile
+projects|rust|+|Rust build folders|days|built again
+projects|python|+|mypy, ruff, pytest and tox caches, __pycache__|days|made again
+projects|reports|+|test results, coverage reports and screenshots|days|the next test run makes new ones
+projects|idle-packages|*|node_modules and .venv of idle projects|idle|npm install or uv sync brings them back
+git|worktrees|*|extra checkouts that hold nothing of their own|days|the branches stay
+git|worktree-packages|*|node_modules and .venv inside extra checkouts|days|npm install or uv sync brings them back
+ides|jetbrains|+|builds, caches and logs of older JetBrains versions|idle|not needed by the newer version
+ides|android-studio|+|caches and logs of older versions|idle|not needed by the newer version
+ides|vscode|+|caches|any|made again
+ides|vscode-insiders|+|caches|any|made again
+ides|cursor|+|caches|any|made again
+ides|windsurf|+|caches|any|made again
+ides|antigravity|+|caches|any|made again
+ides|kiro|+|caches|any|made again
+ides|trae|+|caches|any|made again
+ides|xcode|+|build data (DerivedData)|days|built again
+ides|gone-editors|*|extensions of editors you no longer have|any|install them again
+ides|gone-projects|*|editor data, chats included, of projects that are gone|any|GONE FOR GOOD
+ides|old-ide-settings|*|settings and file history of older IDE versions|idle|GONE FOR GOOD
+ides|cursor-history|*|Cursor's snapshots of earlier AI edits|any|GONE FOR GOOD
+agents|agent-versions|+|old versions of coding agents|days|downloaded again if you ever need one
+agents|agent-caches|+|caches and logs of coding agents|days|caches are made again, old logs are not
+agents|claude-app|+|caches of the Claude app|any|made again
+agents|codex-app|+|caches of the Codex app|any|made again
+agents|agent-temp|*|work files of old Claude sessions|days|GONE FOR GOOD
+browsers|chrome|+|caches|any|made again
+browsers|brave|+|caches|any|made again
+browsers|edge|+|caches|any|made again
+browsers|comet|+|caches|any|made again
+browsers|firefox|+|caches|any|made again
+apps|app-caches|*|cache folders that other apps no longer touch|idle|the app makes them again
+installers|installer-files|+|installers of apps that you installed since|any|they go to the Trash
+installers|updaters|+|app updates that were downloaded and left|days|the app downloads its next update
+trash|trash|*|everything in the Trash|any|GONE FOR GOOD"
+KINDS=$(echo "$AREAS" | cut -d'|' -f1 | uniq | tr '\n' ' ')
+
+# area|app (or apps, split by ";")|folder in Application Support|folder in home|folder in Library/Caches
+EDITORS="vscode|Visual Studio Code|Code|.vscode|
+vscode-insiders|Visual Studio Code - Insiders|Code - Insiders|.vscode-insiders|
+cursor|Cursor|Cursor|.cursor|
+windsurf|Windsurf|Windsurf|.windsurf|
+antigravity|Antigravity|Antigravity|.antigravity|
+kiro|Kiro|Kiro|.kiro|
+trae|Trae|Trae|.trae|
+claude-app|Claude|Claude||
+codex-app|ChatGPT;Codex|Codex||Codex
+chrome|Google Chrome|||Google/Chrome
+brave|Brave Browser|||BraveSoftware/Brave-Browser
+edge|Microsoft Edge|||Microsoft Edge
+comet|Comet|||Comet
+firefox|Firefox|||Firefox"
+
+# name|command|app|where it keeps its data, from the home folder, split by ";"
+AGENTS="Claude Code|claude||.claude
+Claude app||Claude|Library/Application Support/Claude
+Codex|codex|Codex|.codex
+Cursor|cursor-agent|Cursor|.cursor;.local/share/cursor-agent
+Gemini CLI|gemini||.gemini
+Antigravity|agy|Antigravity|.gemini/antigravity;.gemini/antigravity-cli;.antigravity;Library/Application Support/Antigravity
+Copilot CLI|copilot||.copilot
+OpenCode|opencode|OpenCode|.local/share/opencode;.config/opencode
+Windsurf||Windsurf|.codeium/windsurf;Library/Application Support/Windsurf
+Kiro|kiro-cli|Kiro|.kiro;Library/Application Support/Kiro
+Aider|aider||.aider
+Amp|amp||.local/share/amp;.cache/amp
+Goose|goose|Goose|.local/share/goose;.config/goose
+Cline|cline||.cline
+Continue|cn||.continue
+Roo Code|||.roo
+Kilo Code|kilo||.kilocode;.local/share/kilo
+Factory Droid|droid|Factory|.factory
+Qwen Code|qwen||.qwen
+Kimi CLI|kimi||.kimi
+Crush|crush||.local/share/crush
+Grok|grok||.grok
+Junie|junie||.junie
+Augment|auggie||.augment
+Pi|pi||.pi
+OMP|omp||.omp
+OpenClaw|openclaw||.openclaw
+Hermes|hermes||.hermes
+Traycer|traycer|Traycer|.traycer
+Conductor||Conductor|conductor;.conductor
+OpenBot||OpenBot|Library/Application Support/OpenBot"
+
+# folder with one entry a version|what points to the version in use (none: the Claude app's own, keep the newest)
+VERSIONS="$HOME/.local/share/claude/versions|$HOME/.local/bin/claude
+$HOME/.local/share/cursor-agent/versions|$HOME/.local/bin/cursor-agent
+$APPS/Cursor/User/globalStorage/anysphere.cursor-agent-worker/agent-cli/.local/share/cursor-agent/versions|$APPS/Cursor/User/globalStorage/anysphere.cursor-agent-worker/agent-cli/.local/bin/cursor-agent
+$HOME/.copilot/pkg/universal|$HOME/.local/bin/copilot
+$HOME/.codex/packages/standalone/releases|$HOME/.codex/packages/standalone/current
+$HOME/.codex/packages/app-server-daemon/releases|$HOME/.codex/packages/app-server-daemon/current
+$APPS/Claude/claude-code|
+$APPS/Claude/claude-code-vm|"
+
+APP_CACHES="CachedData
+Cache
+Cache.noindex
+Code Cache
+GPUCache
+DawnGraphiteCache
+DawnWebGPUCache
+GraphiteDawnCache
+CachedExtensionVSIXs
+logs"
+
+# Holds one folder a project, named after its path.
+PROJECT_LOGS="$LIB/Caches/claude-cli-nodejs"
+AGENT_CACHES="$HOME/.claude/debug
+$PROJECT_LOGS
+$LIB/Logs/Claude
+$HOME/.codex/log
+$HOME/.copilot/logs
+$HOME/.cache/opencode
+$HOME/.local/share/opencode/log
+$HOME/.local/state/goose/logs
+$HOME/.cache/amp/logs
+$HOME/.continue/index"
+
+names() { # names MARK [GROUP]: the areas with this mark ("" for any)
+  echo "$AREAS" | awk -F'|' -v m="$1" -v g="${2:-}" '(m == "" || $3 == m) && (g == "" || $1 == g) {printf "%s ", $2}'
+}
+about() { echo "$AREAS" | awk -F'|' -v a="$1" -v n="$2" '$2 == a {print $n}'; }
+has_word() { case " $1 " in *" $2 "*) ;; *) return 1 ;; esac; }
+
+usage() {
+  cat <<END
+$BROOM${BOLD}janitor$OFF finds and clears what coding tools and agents leave behind on this Mac.
+
+${BOLD}Show$OFF (deletes nothing)
+  janitor scan                       what can go, in numbered groups
+  janitor storage                    what fills the disk, with the totals that macOS shows
+  janitor list cursor                the folders of an area, largest first
+  janitor list git                   the same for a group; its number works too: janitor list 4
+  janitor list large                 files over $BIG_MB MB in Downloads, Documents, Movies...
+  janitor agents                     the coding agents on this Mac and all they store, chats too
+  janitor log                        what was scanned and deleted; janitor log 1: the last run in full
+
+${BOLD}Clear$OFF (asks before each area)
+  janitor clean                      everything that is safe
+  janitor clean 4                    a group by its number
+  janitor clean git cursor           groups or areas by name
+  janitor clean --dry-run ...        show every folder that would go; deletes nothing
+  janitor clean --yes ...            without questions; a group then means its safe areas
+
+${BOLD}Leave alone$OFF
+  janitor exclude ~/Documents/work   never look there
+  janitor exclude cursor             never offer this area
+  janitor exclude                    show the list
+  janitor include ~/Documents/work   take it off the list
+
+${BOLD}Schedule$OFF
+  janitor "run daily at 9 PM"        look then, and ask in a window before clearing
+  janitor "scan mondays at 8:30 am"  only tell you
+  janitor schedule                   show it; janitor schedule off: stop it
+
+${BOLD}More$OFF
+  janitor help areas                 all groups and areas
+  janitor help worktrees             one area, group or command in detail
+  janitor help settings              how old things must be, and other limits
+  janitor completions zsh            tab completion for zsh or bash
+  janitor --version
+END
+}
+
+help_areas() {
+  local kind n=0
+  for kind in $KINDS; do
+    n=$((n + 1))
+    printf '%s%s. %s%s\n' "$BOLD" "$n" "$(group_title "$kind")" "$OFF"
+    help_group "$kind"
+  done
+  legend
+  echo "More on one of them: janitor help NAME"
+}
+
+help_group() { # the areas of a group, one a line
+  echo "$AREAS" | awk -F'|' -v g="$1" -v dot="$DOT" -v ring="$RING" \
+    '$1 == g {printf "  %s %-18s %s\n", ($3 == "*" ? ring : dot), $2, $4}'
+}
+
+legend() {
+  printf '\n%s safe: made or downloaded again when a tool needs it. Two exceptions: logs of\n  editors, IDEs and agents do not come back, and installer-files go to the Trash.\n%s goes only when you name it\n' "$DOT" "$RING"
+}
+
+help_show() { usage | sed -n '/^.*Show/,/^$/p'; }
+
+help_scan() {
+  cat <<END
+janitor scan looks through all areas. janitor list shows the folders of one of them, or of a group. In a scan:
+  $DOT safe: a plain janitor clean offers it
+  $RING unclear: goes only when you name it, as in janitor clean git or janitor clean 4, or after you quit its app
+  $KEEP stays: only shown, or on your list of exclusions
+  < at most: the tool that looks after it decides how much of it goes
+
+The table at the end shows from which group the space comes. Its columns add up to the size of the group.
+END
+}
+
+help_agents() {
+  cat <<END
+janitor agents shows the coding agents on this Mac, if their app or command is installed, and the size of
+all they store. That includes chats, settings and logins, so it is not what can go.
+
+janitor clean agents, the same group as in a scan, clears only this:
+END
+  help_group agents
+  echo "Chats, memories, settings and logins of agents are never touched."
+}
+
+help_settings() {
+  cat <<END
+Settings are variables of your shell. For one run: JANITOR_DAYS=14 janitor scan
+  JANITOR_DAYS=$DAYS         days for which build folders, checkouts, logs and updates must be unchanged
+  JANITOR_IDLE_DAYS=$IDLE_DAYS   the same for idle projects, older IDE versions and app-caches; at least 7
+  JANITOR_BIG_MB=$BIG_MB     from which size on a file counts as large
+  JANITOR_ROOTS=...      where your projects are, split by ":"; else the usual folders, such as ~/Projects
+  NO_COLOR=1             no colours and no animation
+A schedule keeps the JANITOR settings that it was made with.
+END
+}
+
+detail() { # what an area is, for "janitor help AREA"
+  case "$1" in
+    uv) echo "Runs: uv cache prune. It removes only what uv itself calls unused." ;;
+    homebrew) echo "Runs: brew cleanup -s. Homebrew clears only old downloads and versions." ;;
+    docker-cache) echo "Runs: docker builder prune -f. Docker decides how much of it goes." ;;
+    npx) echo "Tools started with npx, such as MCP servers. Those that run now or came in the last $DAYS days stay." ;;
+    cargo) echo "Cargo downloads or unpacks them again at the next build. Stays while cargo or rust-analyzer runs." ;;
+    go) echo "Runs: go clean -cache -modcache. The next build downloads the modules again." ;;
+    app-caches) echo "Folders in ~/Library/Caches that no other area knows, from 10 MB on. Apple asks apps to live without them, but not every app was tested with that." ;;
+    docker-images) echo "Images that no container uses, older than $DAYS days. You need the Dockerfile of an image that you built yourself. Volumes, and so databases, are never touched." ;;
+    rust) echo "Only folders that git ignores, quiet for $DAYS days, in projects no program works in. One with data, keys or notebooks in it stays." ;;
+    reports) echo "Folders named test-results, playwright-report or coverage. Only those that git ignores, quiet for $DAYS days, in projects no program works in. One with data, keys or notebooks in it stays, and so does a coverage folder without the report of a coverage tool. Tests that are saved in git are never touched." ;;
+    python) echo "Only folders that git ignores, quiet for $DAYS days, in projects no program works in." ;;
+    idle-packages) echo "In your own projects, if nothing changed there for $IDLE_DAYS days and a lock file says what to install. npm install or uv sync brings them back, but not what you installed or changed in them by hand." ;;
+    worktrees) echo "The extra checkouts that agents make for each task. One goes only if nothing in it is unique: no uncommitted changes, every commit is pushed or on another branch, and of the files git ignores only those that tools make again, such as node_modules or dist. A .env or a local database keeps it. It must be quiet for $DAYS days, unlocked and not in use. Its branch stays. janitor list worktrees also shows the checkouts that stay, and why." ;;
+    worktree-packages) echo "The checkout itself stays. Only if a lock file says what to install: npm install or uv sync brings the packages back. What you installed or changed in them by hand does not come back." ;;
+    jetbrains | android-studio) echo "What older versions left. The version you use is not touched. Settings, plugins and file history are in old-ide-settings." ;;
+    gone-editors) echo "The editor's app is not on this Mac any more, but its extensions are." ;;
+    gone-projects) echo "The project folder no longer exists. If you only moved it, the chats an editor kept for it would be lost." ;;
+    old-ide-settings) echo "JetBrains keeps these for ever. Newer versions copied the settings when you first started them." ;;
+    agent-versions) echo "Versions that no launcher and no running program uses. $DAYS days old at least." ;;
+    agent-caches) echo "Only caches and logs. Chats, memories, settings and logins of agents are never touched." ;;
+    agent-temp) echo "Scratch folders in $AGENT_TMP. A session that you open again would miss its old scratch files." ;;
+    installer-files) echo "Taken only if an app of the same name was put on this Mac after the download. They go to the Trash." ;;
+    trash) echo "Cannot be undone. The terminal needs Full Disk Access: System Settings, Privacy & Security." ;;
+  esac
+  [ -z "$(editor "$1" 2)" ] || echo "Quit $(app_name "$1") first. Only its caches and logs go: no settings, chats, logins or history."
+}
+
+help() {
+  local topic="${1:-}" mark
+  topic=$(new_name "$topic")
+  case "$topic" in
+    '' | help) usage; return ;;
+    areas | groups) help_areas; return ;;
+    scan) help_show; help_scan; return ;;
+    list) help_show
+      echo "janitor list shows every folder of an area or a group. For worktrees it also shows the checkouts that stay, and why."; return ;;
+    storage) help_show
+      echo "janitor storage measures the whole disk, not only what can go. A scan shows the same bar in short."; return ;;
+    agents) help_agents; return ;;
+    settings) help_settings; return ;;
+    completions) echo 'For zsh, in a folder of your $fpath: janitor completions zsh >_janitor'
+      echo 'For bash, in ~/.bash_profile: eval "$(janitor completions bash)"'
+      echo "Homebrew does this for you."; return ;;
+    clean) usage | sed -n '/^.*Clear/,/^$/p'
+      echo "At each question: y yes, n no, a yes to all safe ones from here, q quit. Nothing goes before the last answer."; return ;;
+    exclude | include) usage | sed -n '/^.*Leave alone/,/^$/p'
+      echo "Git worktrees of an excluded repository are left alone too, and the logs that Claude Code keeps for it. You can also edit the list: $EXCLUDE"
+      echo "Put quotes around a name with spaces: janitor exclude ~/Documents/\"my work\""; return ;;
+    schedule) usage | sed -n '/^.*Schedule/,/^$/p'
+      cat <<END
+The words can come in any order:
+  how often   hourly, daily, weekly, monthly, every monday, mon-fri, weekdays, weekends, on the 1st of every month
+  when        9 pm, 21:00, 21.00, noon, midnight, or morning, afternoon, evening, night: "every evening at 8"
+  what        scan or clean, and safe areas or groups: "clean agents and npm every friday at 18:00"
+One time and one day of the month only. What it does not understand, or what contradicts itself, it refuses.
+END
+      echo "Nothing is deleted without your click in the window."; return ;;
+    log) echo "janitor log shows the last runs, janitor log 1 the last one in full: what it found, removed and skipped."
+      echo "The log is a text file with tabs between the columns: $AUDIT"; return ;;
+  esac
+  if has_word "$(names "")" "$topic"; then
+    mark=$(about "$topic" 3)
+    printf '%s%s%s: %s\n' "$BOLD" "$topic" "$OFF" "$(about "$topic" 4)"
+    detail "$topic"
+    if [ "$mark" = + ]; then echo "Safe: a plain janitor clean offers it."; else echo "Goes only when you name it."; fi
+    printf '\n  janitor list %-20s what is in it\n  janitor clean %-19s clear it\n  janitor exclude %-17s never offer it\n' "$topic" "$topic" "$topic"
+  elif has_word "$KINDS" "$topic"; then
+    printf '%s%s%s\n' "$BOLD" "$(group_title "$topic")" "$OFF"
+    help_group "$topic"
+    legend
+  else echo "janitor help: nothing about '$topic'. Try: janitor help areas" >&2; exit 2; fi
+}
+
+have() { command -v "$1" >/dev/null 2>&1; }
+human() { awk -v m="${1:-0}" 'BEGIN{ if (m >= 1000) printf "%.1f GB", m/1000; else printf "%d MB", m }'; }
+MB='{s += $1} END {print int((s * 1024 + 999999) / 1000000)}' # KB in, MB as macOS counts them out
+each_size() { # "KB<tab>path" for the paths on stdin
+  tr '\n' '\0' | xargs -0 -P8 -n4 /usr/bin/du -sk 2>/dev/null
+}
+size() { each_size | awk "$MB"; }
+free_mb() { df -k "$HOME" | awk 'NR == 2 {print int($4 * 1024 / 1000000)}'; }
+tilde() { case "$1" in "$HOME"/*) plain "~${1#"$HOME"}" ;; *) plain "$1" ;; esac; }
+
+stop_children() { # what still measures in the background: Ctrl-C does not reach it. Only what this janitor started.
+  local pids="" _
+  # Halted first, so that none starts another or complains that one is gone. Again for those that were just starting.
+  for _ in 1 2 3; do
+    pids="$pids $(ps -axo pid=,ppid= | awk -v top=$$ '{ up[$1] = $2 }
+      END { for (p in up) { q = p; while (q in up && q != top && q > 1) q = up[q]; if (q == top && p != top) print p } }')"
+    kill -STOP $pids 2>/dev/null
+  done
+  { kill -KILL $pids; wait; } 2>/dev/null
+}
+
+halt() { # Ctrl-C and the like: stop here, do not go on with the next area
+  trap '' INT HUP TERM
+  say ""
+  stop_children
+  [ -z "${RUN:-}" ] || audit end - 0 "stopped before the end"
+  # NOW is the area that is being cleared.
+  if [ -n "${NOW:-}" ]; then printf '\nStopped. What went until now: janitor log 1\n' >&2
+  else printf '\nStopped. Nothing was deleted.\n' >&2; fi
+  exit "$1"
+}
+
+workspace() { # a folder for what is found, gone again however this ends
+  trap 'halt 130' INT
+  trap 'halt 129' HUP
+  trap 'halt 143' TERM
+  TMP=$(mktemp -d) || exit 1
+  trap 'say ""; rm -rf "$TMP"' EXIT
+}
+
+prepare() { # prepare [TEXT]: what to say while it takes a while
+  # Python, uv, npm and go take settings, and even code, from the current folder. That may be a project.
+  cd / || exit 1
+  workspace
+  load_excluded
+  [ -z "${1:-}" ] || say "$1"
+  look_who_works
+}
+
+# ---- the log: time, run, event, area, MB, text
+
+audit() { # EVENT AREA MB TEXT
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(date '+%F %T')" "$RUN" "$1" "$2" "$3" "$4" >>"$AUDIT" 2>/dev/null
+}
+
+begin() { # what the user started
+  RUN="$(date +%Y%m%d%H%M%S)-$$"
+  mkdir -p "$STATE" && chmod 700 "$STATE"
+  if [ "$(wc -l 2>/dev/null <"$AUDIT" || echo 0)" -gt 20000 ]; then
+    tail -10000 "$AUDIT" >"$AUDIT.new" && mv "$AUDIT.new" "$AUDIT"
+  fi
+  audit start - 0 "$*"
+  chmod 600 "$AUDIT"
+}
+
+audit_found() { # one line an area that holds something
+  local area mb count
+  for area in "$@"; do
+    IFS='|' read -r mb _ count _ _ <"$TMP/row-$area"
+    [ "$mb" = 0 ] && [ "${count:-0}" = 0 ] || audit found "$area" "$mb" "${count:+$count items}"
+  done
+}
+
+runs() { # run id<tab>time<tab>command<tab>found MB<tab>removed<tab>skipped<tab>end text, newest first
+  [ -s "$AUDIT" ] || return
+  awk -F'\t' '
+    $3 == "start" { order[++n] = $2; time[$2] = substr($1, 1, 16); command[$2] = $6 }
+    $3 == "found" { found[$2] += $5 }
+    $3 == "removed" || $3 == "trashed" || $3 == "ran" { removed[$2]++ }
+    $3 == "skipped" { skipped[$2]++ }
+    $3 == "end" { end[$2] = $6 }
+    END { for (i = n; i > 0; i--) { r = order[i]
+      printf "%s\t%s\t%s\t%d\t%d\t%d\t%s\n", r, time[r], command[r], found[r], removed[r], skipped[r], (r in end) ? end[r] : "did not finish" } }' "$AUDIT"
+}
+
+log() {
+  only "log" 1 "$@"
+  local n=0 id time command found removed skipped text event area mb
+  if [ $# -gt 0 ]; then
+    case "$1" in *[!0-9]* | 0) echo "janitor log: name a run by its number, 1 is the last one" >&2; exit 2 ;; esac
+    IFS=$'\t' read -r id time command _ _ _ text < <(runs | sed -n "$1p")
+    [ -n "$id" ] || { echo "janitor log: there is no run $1" >&2; exit 2; }
+    printf '%s%s   janitor %s%s   %s\n' "$BOLD" "$time" "$command" "$OFF" "$text"
+    awk -F'\t' -v r="$id" '$2 == r && $3 != "start" && $3 != "end"' "$AUDIT" | while IFS=$'\t' read -r _ _ event area mb text; do
+      printf '  %-8s %-18s %s%9s%s   %s\n' "$event" "$area" "$BOLD" "$([ "$mb" = 0 ] && echo - || human "$mb")" "$OFF" "$(tilde "$text")"
+    done
+    return
+  fi
+  [ -s "$AUDIT" ] || { echo "Nothing is logged yet."; return; }
+  runs | head -15 | while IFS=$'\t' read -r id time command found removed skipped text; do
+    n=$((n + 1))
+    printf '%s%3s.%s %s   %-34s %s%s%s\n' "$BOLD" "$n" "$OFF" "$time" "$(shorten 34 "$command")" "$text" \
+      "$([ "$removed" = 0 ] || echo ", $removed cleared")" "$([ "$skipped" = 0 ] || echo ", $skipped skipped")"
+  done
+  printf '\n%sOne run in full: janitor log 1. The file: %s%s\n' "$DIM" "$(tilde "$AUDIT")" "$OFF"
+}
+
+shorten() { # shorten WIDTH TEXT: keeps the end, which tells more in a path
+  if [ "${#2}" -le "$1" ]; then echo "$2"; else echo "...${2: -$(($1 - 3))}"; fi
+}
+
+# ---- the fence: the only places and names each area may ever delete. Every path has to pass it twice,
+# when it is found and again right before it goes.
+
+below() { # below PATH FOLDER LEVELS: PATH lies exactly so many levels below FOLDER
+  local rest="${1#"$2"/}" slashes
+  [ "$rest" != "$1" ] && [ -n "$rest" ] || return 1
+  slashes=${rest//[!\/]/}
+  [ "${#slashes}" = "$(($3 - 1))" ]
+}
+
+fits() { # fits AREA PATH
+  local path="$2" name="${2##*/}" caches="$LIB/Caches" dir root _
+  # A line break or tab in a name could make one path look like another.
+  case "$path" in *[[:cntrl:]]* | *//* | */./* | */../* | */. | */.. | */) return 1 ;; esac
+  case "$path" in "$HOME"/*/* | "$AGENT_TMP"/*/*) ;; *) return 1 ;; esac
+  case "$1" in
+    rust) [ "$name" = target ] ;;
+    python) case "$name" in .mypy_cache | .ruff_cache | .pytest_cache | .tox | .nox | __pycache__) ;; *) return 1 ;; esac ;;
+    reports) case "$name" in test-results | playwright-report | coverage) ;; *) return 1 ;; esac ;;
+    idle-packages | worktree-packages) case "$name" in node_modules | .venv) ;; *) return 1 ;; esac ;;
+    worktrees) [ -f "$path/.git" ] ;;
+    npm) [ "$path" = "$caches/node-gyp" ] ;;
+    npx) below "$path" "$HOME/.npm/_npx" 1 ;;
+    cargo) case "$path" in "$CARGO/registry/cache" | "$CARGO/registry/src" | "$CARGO/git/checkouts") ;; *) return 1 ;; esac ;;
+    updaters)
+      case "$name" in
+        *-updater | *.ShipIt) below "$path" "$caches" 1 || below "$path" "$APPS/Caches" 1 ;;
+        [Uu]pdates) below "$path" "$caches" 2 ;;
+        *) return 1 ;;
+      esac ;;
+    app-caches) below "$path" "$caches" 1 && case "$name" in com.apple.*) return 1 ;; esac ;;
+    jetbrains | android-studio)
+      dir=JetBrains; [ "$1" = jetbrains ] || dir=Google
+      below "$path" "$LIB/Logs/$dir" 1 || { below "$path" "$caches/$dir" 2 && [ "$name" != LocalHistory ]; } \
+        || { [ "$1" = jetbrains ] && below "$path" "$APPS/JetBrains/Toolbox/apps" 3; } ;;
+    old-ide-settings)
+      case "$name" in
+        LocalHistory) below "$path" "$caches/JetBrains" 2 || below "$path" "$caches/Google" 2 ;;
+        *[0-9].[0-9]*) below "$path" "$APPS/JetBrains" 1 || below "$path" "$APPS/Google" 1 ;;
+        *) return 1 ;;
+      esac ;;
+    xcode) below "$path" "$LIB/Developer/Xcode/DerivedData" 1 ;;
+    cursor-history) [ "$path" = "$APPS/Cursor/snapshots" ] ;;
+    gone-projects)
+      while IFS='|' read -r _ _ dir root _; do
+        [ -n "$root" ] && below "$path" "$APPS/$dir/User/workspaceStorage" 1 && return 0
+      done <<<"$EDITORS"
+      return 1 ;;
+    gone-editors)
+      while IFS='|' read -r _ _ _ dir _; do [ -n "$dir" ] && [ "$path" = "$HOME/$dir/extensions" ] && return 0; done <<<"$EDITORS"
+      return 1 ;;
+    agent-versions)
+      while IFS='|' read -r root _; do below "$path" "$root" 1 && case "$name" in [0-9]*) return 0 ;; esac; done <<<"$VERSIONS"
+      return 1 ;;
+    agent-caches)
+      while IFS= read -r root; do below "$path" "$root" 1 && return 0; done <<<"$AGENT_CACHES"
+      return 1 ;;
+    agent-temp) below "$path" "$AGENT_TMP" 2 ;;
+    installer-files)
+      below "$path" "$HOME/Downloads" 1 || below "$path" "$HOME/Downloads" 2 || return 1
+      case "$name" in *.[Dd][Mm][Gg] | *.[Pp][Kk][Gg] | *.[Mm][Pp][Kk][Gg] | *.[Xx][Ii][Pp] | *.[Zz][Ii][Pp]) ;; *) return 1 ;; esac ;;
+    trash) below "$path" "$HOME/.Trash" 1 ;;
+    *)
+      # Editors, browsers and apps: their folder in Library/Caches, and cache folders of theirs by name.
+      IFS='|' read -r _ _ dir _ root < <(grep "^$1|" <<<"$EDITORS") || return 1
+      [ -n "$root" ] && [ "$path" = "$caches/$root" ] && return 0
+      [ -n "$dir" ] && below "$path" "$APPS/$dir" 1 && has_line "$APP_CACHES" "$name" ;;
+  esac
+}
+fitting() { local path; while IFS= read -r path; do fits "$1" "$path" && echo "$path"; done; } # fitting AREA
+has_line() { case $'\n'"$1"$'\n' in *$'\n'"$2"$'\n'*) ;; *) return 1 ;; esac; }
+
+changed_lately() { # changed_lately PATH DAYS: also yes when find cannot look everywhere
+  local out
+  out=$(find "$1" -mtime "-$2" -print -quit 2>/dev/null) || return 0
+  [ -n "$out" ]
+}
+
+# ---- folders and areas the user excluded
+
+full() { # an entry as a full path without a slash at the end
+  local path="$1"
+  case "$path" in '~') path="$HOME" ;; '~/'*) path="$HOME/${path#??}" ;; esac
+  echo "${path%/}"
+}
+
+real() { # the same place without symlinks
+  if [ -d "$1" ]; then (cd -- "$1" 2>/dev/null && pwd -P)
+  else echo "$(cd -- "$(dirname -- "$1")" 2>/dev/null && pwd -P)/$(basename -- "$1")"; fi
+}
+
+excluded() { # the user's list, one full path a line; blank lines and # comments do not count
+  local line
+  [ -e "$EXCLUDE" ] || return 0
+  [ -r "$EXCLUDE" ] || { echo "janitor: cannot read $EXCLUDE, so I stop here" >&2; return 1; }
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      '' | '#'*) ;;
+      /* | '~' | '~/'*) full "$line" ;;
+      area:*) ;;
+      *) echo "janitor: not a full path in $EXCLUDE: $line" >&2; return 1 ;;
+    esac
+  done <"$EXCLUDE"
+}
+
+excluded_areas() { sed -n 's/^area:\([a-z-]*\).*/\1/p' "$EXCLUDE" 2>/dev/null; }
+offered() { # leaves out the areas the user excluded
+  local area no
+  no=$(excluded_areas | tr '\n' ' ')
+  for area in "$@"; do has_word "$no" "$area" || printf '%s ' "$area"; done
+}
+areas_of() { # an area or a group -> its areas, nothing for anything else
+  local area
+  area=$(new_name "$1")
+  if has_word "$(names "")" "$area"; then echo "$area"; elif has_word "$KINDS" "$1"; then names "" "$1"; fi
+}
+
+load_excluded() {
+  local path
+  # A list that cannot be read must never count as an empty one.
+  excluded >"$TMP/mine" || exit 1
+  while IFS= read -r path; do
+    echo "$path"
+    [ ! -e "$path" ] || real "$path"
+  done <"$TMP/mine" | sort -u >"$TMP/excluded" || exit 1
+  project_names <"$TMP/excluded" >"$TMP/excluded-names" || exit 1
+}
+
+project_names() { # folders -> how the names of their logs begin, as patterns
+  # Claude writes "-" for all but plain letters and digits, so "/a/foo bar" and "/a/foo-bar" have the same name.
+  # In doubt a log stays. An accent can be part of its letter or stand behind it.
+  local path
+  while IFS= read -r path; do
+    printf '%s\n' "$path"
+    printf '%s\n' "$path" | iconv -f UTF-8 -t UTF-8-MAC 2>/dev/null
+    printf '%s\n' "$path" | iconv -f UTF-8-MAC -t UTF-8 2>/dev/null
+  done | LC_ALL=C sed -E $'s/[^A-Za-z0-9\x80-\xff]/-/g; s/[\x80-\xff]+/-+/g' | LC_ALL=C sort -u
+}
+
+without_logs() { # drops the logs of excluded projects, and of folders in them
+  LC_ALL=C awk -v names="$TMP/excluded-names" -v root="$PROJECT_LOGS/" '
+    BEGIN { while ((got = (getline line < names)) > 0) { all[++n] = tolower(line) }; if (got < 0) exit 1 }
+    index($0, root) == 1 { name = tolower(substr($0, length(root) + 1)); sub(/\/.*/, "", name)
+      for (i = 1; i <= n; i++) {
+        if (name ~ ("^" all[i] "(-|$)")) next
+        # Claude cuts long names, so the name may end before that of the folder does.
+        plain = all[i]; gsub(/[+]/, "", plain)
+        if (length(name) >= 180 && substr(name, 1, 180) == substr(plain, 1, 180)) next } }
+    { print }'
+}
+
+outside() { # drops paths that are in the list $1, lie below an entry, or hold one
+  awk -v list="$1" '
+    BEGIN { while ((got = (getline line < list)) > 0) no[++n] = tolower(line) "/"; if (got < 0) exit 1 }
+    { p = tolower($0) "/"; for (i = 1; i <= n; i++) if (index(p, no[i]) == 1 || index(no[i], p) == 1) next; print }'
+}
+allowed() { outside "$TMP/excluded" | without_logs; }
+is_excluded() { [ -z "$(echo "$1" | allowed)" ]; }
+
+show_excluded() { # folders on stdin, then the areas
+  local path
+  while IFS= read -r path; do
+    [ -z "$path" ] || echo "  $KEEP $(tilde "$path")$([ -e "$path" ] || echo "   (not found)")"
+  done
+  excluded_areas | while IFS= read -r path; do echo "  $KEEP area $path"; done
+}
+
+add_excluded() { # one line to the list
+  if grep -qxF -- "$1" "$EXCLUDE" 2>/dev/null; then echo "already excluded: $(tilde "$1")"; return; fi
+  # A list edited by hand may lack its last line break.
+  [ ! -s "$EXCLUDE" ] || [ -z "$(tail -c1 "$EXCLUDE")" ] || echo >>"$EXCLUDE" || exit 1
+  echo "$1" >>"$EXCLUDE" || exit 1
+  echo "excluded: $(tilde "$1")"
+}
+
+exclude() {
+  local arg area list
+  list=$(excluded) || exit 1
+  if [ $# = 0 ]; then
+    if [ -n "$list$(excluded_areas)" ]; then echo "$list" | show_excluded; else echo "Nothing is excluded."; fi
+    printf '\n%sAdd a folder: janitor exclude ~/Documents/work   an area: janitor exclude cursor   take off: janitor include ...%s\n' "$DIM" "$OFF"
+    return
+  fi
+  for arg in "$@"; do
+    if [ -n "$(areas_of "$arg")" ] && [ -e "$arg" ]; then
+      echo "janitor exclude: '$arg' is an area and a folder here. For the folder: janitor exclude ./$arg   For the area: start janitor somewhere else" >&2; exit 2
+    fi
+    [ -n "$(areas_of "$arg")" ] || [ -e "$arg" ] \
+      || { echo "janitor exclude: there is no folder or area '$arg'. Put quotes around a name with spaces." >&2; exit 2; }
+  done
+  mkdir -p "$(dirname "$EXCLUDE")" || exit 1
+  for arg in "$@"; do
+    if [ -n "$(areas_of "$arg")" ]; then for area in $(areas_of "$arg"); do add_excluded "area:$area"; done
+    else add_excluded "$(real "$arg")"; fi
+  done
+}
+
+include() {
+  local arg path line found area
+  [ $# -gt 0 ] || { echo "janitor include: name a folder or an area. The list: janitor exclude" >&2; exit 2; }
+  excluded >/dev/null || exit 1
+  [ -e "$EXCLUDE" ] || { echo "Nothing is excluded."; return; }
+  for arg in "$@"; do
+    # The folder may be gone by now, so the name as typed counts too.
+    area=" $(areas_of "$arg" | tr '\n' ' ') "
+    path=$(real "$arg"); found=no
+    while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in
+        area:*) if has_word "$area" "${line#area:}"; then found=yes; else echo "$line"; fi ;;
+        *) case "$(full "$line")" in "$path" | "$(full "$arg")") found=yes ;; *) printf '%s\n' "$line" ;; esac ;;
+      esac
+    done <"$EXCLUDE" >"$EXCLUDE.new" || exit 1
+    if [ "$found" = yes ]; then mv "$EXCLUDE.new" "$EXCLUDE" && echo "no longer excluded: $(tilde "$arg")"
+    else rm "$EXCLUDE.new"; echo "janitor include: not on the list: $arg" >&2; exit 2; fi
+  done
+}
+
+# ---- filters that look at many folders at once; one path a line in and out
+
+look_who_works() { # the folders that programs work in, the files they have open, and the programs themselves
+  # -n -P: do not ask the network for names, which takes 20 seconds.
+  lsof -nP -u "$(id -u)" -Fn 2>/dev/null | sed -n 's/^n//p' | grep '^/' | sort -u >"$TMP/busy"
+  # An empty list means that the look failed; without it nothing would be protected.
+  [ -s "$TMP/busy" ] || { say ""; stop "cannot see which folders are in use, so I stop here"; }
+  # A script that runs shows only in the command line of node, python and the like.
+  ps -axwwo command= >"$TMP/commands" && [ -s "$TMP/commands" ] || { say ""; stop "cannot see which programs run, so I stop here"; }
+}
+
+not_busy() { # drops folders that a program works in, has something open in, or names; with "parent", looks at their parents
+  without "$TMP/busy" "${1:-}" | LC_ALL=C awk -v commands="$TMP/commands" -v parent="${1:-}" '
+    BEGIN { while ((got = (getline line < commands)) > 0) if (index(line, "/")) all[++n] = line; if (got < 0) exit 1 }
+    { p = $0; if (parent != "") sub(/\/[^\/]*$/, "", p)
+      for (i = 1; i <= n; i++) { rest = all[i]
+        while (at = index(rest, p)) { rest = substr(rest, at + length(p))
+          # The name must end here: "/a/web" is not named by "/a/website".
+          if (rest == "" || rest !~ /^[A-Za-z0-9_.-]/) next } }
+      print }'
+}
+
+without() { # drops paths that are in the list $1 or hold something from it; with $2=parent, looks at their parents
+  awk -v hits="$1" -v parent="${2:-}" '
+    BEGIN { while ((got = (getline h < hits)) > 0) while (h != "" && !(h in up)) { up[h]; sub(/\/[^\/]*$/, "", h) }
+            if (got < 0) exit 1 }
+    { p = $0; if (parent != "") sub(/\/[^\/]*$/, "", p); if (!(p in up)) print }'
+}
+in_use() { [ -z "$(echo "$1" | not_busy)" ]; }
+
+is_quiet() { changed_lately "$1" "$QUIET_DAYS" || echo "$1"; }
+quiet() { # quiet DAYS: drops folders in which something changed since, however deep
+  local QUIET_DAYS="$1"
+  in_parallel is_quiet
+}
+
+in_parallel() { # runs function $1 on every line, eight at a time
+  local dir i line
+  dir=$(mktemp -d "$TMP/parallel.XXXXXX"); cat >"$dir/in"
+  for i in 0 1 2 3 4 5 6 7; do
+    awk -v i="$i" 'NR % 8 == i' "$dir/in" | while IFS= read -r line; do "$1" "$line" </dev/null; done >"$dir/out-$i" &
+  done
+  wait
+  sort "$dir"/out-*
+}
+
+# ---- projects: one walk and a few questions to git, shared by all areas
+
+roots() {
+  local path name
+  if [ -n "${JANITOR_ROOTS:-}" ]; then echo "$JANITOR_ROOTS" | tr ':' '\n'; return; fi
+  for path in "$HOME"/*/ "$HOME"/Documents/*/; do
+    name=$(basename "$path" | tr '[:upper:]' '[:lower:]')
+    has_word "code dev projects developer development src repos github gitlab workspace workspaces git" "$name" && echo "${path%/}"
+  done
+  # Where agents keep the checkouts they make.
+  for name in .codex/worktrees .cursor/worktrees .t3/worktrees .traycer/worktrees conductor/workspaces; do
+    echo "$HOME/$name"
+  done
+}
+
+find_folders() {
+  local i path skip=()
+  while IFS= read -r path; do
+    skip+=(-ipath "$(echo "$path" | sed 's/[][*?\\]/\\&/g')" -prune -o)
+  done <"$TMP/excluded"
+  roots | sort -u | while IFS= read -r path; do
+    [ -d "$path" ] || continue
+    path=$(cd -- "$path" && pwd -P) || continue
+    find "$path" -mindepth 1 -maxdepth 1 ! -name '*[[:cntrl:]]*' \( -type d -o -name .git \) 2>/dev/null
+    # The root may itself lie in a checkout.
+    [ -e "$path/.git" ] || git -C "$path" rev-parse --show-toplevel 2>/dev/null | sed 's|$|/.git|'
+  done | sort -u >"$TMP/start"
+  for i in 0 1 2 3 4 5 6 7; do
+    (
+      start=()
+      while IFS= read -r path; do start+=("$path"); done < <(awk -v i="$i" 'NR % 8 == i' "$TMP/start")
+      [ ${#start[@]} -gt 0 ] || exit 0
+      find "${start[@]}" -maxdepth 7 -name '*[[:cntrl:]]*' -prune -o ${skip[@]+"${skip[@]}"} \( -name .git -o -type d \( -name node_modules \
+        -o -name .venv -o -name target -o -name test-results -o -name playwright-report \
+        -o -name .mypy_cache -o -name .ruff_cache -o -name .pytest_cache -o -name .tox -o -name .nox \
+        -o -name __pycache__ \) \) -prune -print -o -type d -name coverage -print
+    ) >"$TMP/walk-$i" 2>/dev/null &
+  done
+  wait
+  cat "$TMP"/walk-* | sort -u | allowed >"$TMP/all"
+  find_checkouts >"$TMP/checkouts-all"
+  # An extra worktree belongs to its repository: when that is excluded, so is the worktree.
+  cut -f2 "$TMP/checkouts-all" | allowed >"$TMP/own-git"
+  awk -F'\t' -v ok="$TMP/own-git" 'BEGIN { while ((getline l < ok) > 0) own[l] } !($2 in own) {print $1}' \
+    "$TMP/checkouts-all" >"$TMP/not-mine"
+  outside "$TMP/not-mine" <"$TMP/all" >"$TMP/found"
+  awk -F'\t' -v ok="$TMP/own-git" 'BEGIN { while ((getline l < ok) > 0) own[l] } $2 in own' "$TMP/checkouts-all" >"$TMP/checkouts"
+}
+
+find_checkouts() { # folder<TAB>its git folder<TAB>main, worktree or submodule
+  local path top line gitdir kind
+  grep '/\.git$' "$TMP/all" | while IFS= read -r path; do
+    top=${path%/.git}; gitdir=$path; kind=main
+    if [ -f "$path" ]; then
+      IFS= read -r line <"$path"
+      gitdir=${line#gitdir: }
+      case "$gitdir" in /*) ;; *) gitdir=$(git -C "$top" rev-parse --absolute-git-dir 2>/dev/null) || continue ;; esac
+      # Submodules have a .git file too.
+      case "$gitdir" in */worktrees/*) kind=worktree ;; *) kind=submodule ;; esac
+    fi
+    [ -d "$gitdir" ] && printf '%s\t%s\t%s\n' "$top" "$gitdir" "$kind"
+  done
+}
+
+named() { grep -E "/($1)\$" "$TMP/found"; }
+
+owned() { # path -> innermost checkout<TAB>path
+  awk -F'\t' -v tops="$TMP/checkouts" '
+    BEGIN { while ((getline line < tops) > 0) { split(line, f, "\t"); top[f[1]] } }
+    { p = $0; while (sub(/\/[^\/]*$/, "", p) && p != "") if (p in top) { print p "\t" $0; next } }'
+}
+
+only_in() { awk -F'\t' -v list="$1" 'BEGIN { while ((getline l < list) > 0) ok[l] } $1 in ok'; }
+
+ignored_in() { # those of the folders in $OWNED that checkout $1 ignores, and holds no saved file of
+  local dir
+  # Something else than a file under this name would keep git waiting.
+  [ ! -e "$1/.gitignore" ] || [ -f "$1/.gitignore" ] || return
+  dir=$(mktemp -d "$TMP/ignored.XXXXXX")
+  top="$1" awk -F'\t' '$1 == ENVIRON["top"] {print $2}' "$OWNED" | tr '\n' '\0' \
+    | git -C "$1" check-ignore -z --stdin 2>/dev/null | tr '\0' '\n' >"$dir/ignored"
+  [ -s "$dir/ignored" ] || return
+  # When git cannot say which files are saved, none of the folders go.
+  tr '\n' '\0' <"$dir/ignored" | xargs -0 "${LIMIT[@]}" "$GIT" --no-pager -C "$1" --literal-pathspecs ls-files -z -- >"$dir/raw" 2>/dev/null || return
+  tr '\0' '\n' <"$dir/raw" | top="$1" awk '{print ENVIRON["top"] "/" $0}' >"$dir/saved"
+  without "$dir/saved" <"$dir/ignored"
+}
+ignored() { cut -f1 "$OWNED" | sort -u | in_parallel ignored_in; }
+
+quiet_checkouts() { # KIND DAYS: nothing done there for so long, not locked, nobody at work
+  local dir top gitdir
+  dir=$(mktemp -d "$TMP/checkouts.XXXXXX")
+  awk -F'\t' -v k="$1" '$3 == k {print $2}' "$TMP/checkouts" | tr '\n' '\0' \
+    | xargs -0 sh -c 'd=$1; shift; exec /usr/bin/find "$@" -maxdepth 2 \( -name HEAD -o -name index \) -mtime "-$d" -print' \
+      sh "$2" >"$dir/hits" 2>/dev/null
+  awk -F'\t' -v k="$1" '$3 == k {print $2}' "$TMP/checkouts" | without "$dir/hits" >"$dir/quiet"
+  awk -F'\t' -v ok="$dir/quiet" 'BEGIN { while ((getline l < ok) > 0) q[l] } $2 in q {print $1 "\t" $2}' "$TMP/checkouts" \
+    | while IFS=$'\t' read -r top gitdir; do [ -e "$gitdir/locked" ] || echo "$top"; done | not_busy
+}
+
+quiet_checkout() { # the same for one checkout, asked again right before something goes
+  local gitdir
+  gitdir=$(git -C "$1" rev-parse --absolute-git-dir 2>/dev/null) || return 1
+  [ ! -e "$gitdir/locked" ] || return 1
+  [ -z "$(find "$gitdir" -maxdepth 2 \( -name HEAD -o -name index \) -mtime "-$2" 2>/dev/null)" ] || return 1
+  ! in_use "$1"
+}
+
+made_again() { # a file or folder that git ignores and that tools make again
+  case "$1" in
+    node_modules | .venv | __pycache__ | target | dist | build | coverage | htmlcov | .next | .nuxt | .svelte-kit \
+      | .turbo | .vite | .parcel-cache | .gradle | .mypy_cache | .ruff_cache | .pytest_cache | .tox | .nox \
+      | .nyc_output | test-results | playwright-report | *.egg-info | *.pyc | *.tsbuildinfo | .eslintcache | .coverage \
+      | next-env.d.ts | .DS_Store) ;;
+    *) return 1 ;;
+  esac
+}
+
+not_from_cargo() { # the first thing in a Rust build folder that Cargo does not put there
+  local path name
+  while IFS= read -r path; do
+    name=${path##*/}
+    case "${path#"$1"/}" in
+      */*) ;; # in debug or release, or in those of a target such as aarch64-apple-darwin
+      *)
+        case "$name" in debug | release | doc | tmp | package | rust-analyzer | flycheck* | nextest | CACHEDIR.TAG \
+          | .rustc_info.json | .rustdoc_fingerprint.json | .future-incompat-report.json | .cargo-lock | .DS_Store \
+          | aarch64-* | x86_64-* | armv7* | i686-* | riscv* | thumbv* | wasm32-*) continue ;; esac
+        echo "$path"; return ;;
+    esac
+    case "$name" in
+      build | deps | examples | incremental | .fingerprint | .cargo-lock | .cargo-build-lock | .cargo-artifact-lock | .DS_Store | debug | release | *.dSYM) ;;
+      *.d | *.rlib | *.rmeta | *.a | *.dylib | *.so | *.o | *.wasm | *.exe | *.pdb) ;;
+      # A program has no ending and can be started. Everything else was put there by someone.
+      *) [ -f "$path" ] && [ -x "$path" ] && [ "$name" = "${name%.*}" ] || { echo "$path"; return; } ;;
+    esac
+  done < <(find "$1" -mindepth 1 -maxdepth 1; find "$1" -mindepth 2 -maxdepth 2 \( -path '*/debug/*' -o -path '*/release/*' \)
+    find "$1" -mindepth 3 -maxdepth 3 \( -path '*-*/debug/*' -o -path '*-*/release/*' \) ! -path '*/target/debug/*' ! -path '*/target/release/*'
+    find "$1" -mindepth 3 -maxdepth 4 -path '*/examples/*' ! -path '*/examples/*/*' ! -path '*/deps/*' ! -path '*/build/*')
+}
+
+treasure_in() { # the first thing in a folder that no build makes: data, keys, notebooks, models, repositories
+  local path
+  # Other tools keep things in there too: Solana puts the only key of a program into target/deploy.
+  if [ "${1##*/}" = target ]; then
+    path=$(not_from_cargo "$1") || return 1
+    [ -z "$path" ] || { echo "$path"; return; }
+  fi
+  find "$1" -name node_modules -prune -o -name .venv -prune -o \( -name .git -o -iname '.env*' -o -iname '*.env' \
+    -o -iname '*.db' -o -iname '*.db3' -o -iname '*.sqlite*' -o -iname '*.mdb' -o -iname '*.dump' -o -iname '*.bak' \
+    -o -iname '*.pem' -o -iname '*.key' -o -iname '*.p8' -o -iname '*.p12' -o -iname '*.pfx' -o -iname '*.jks' \
+    -o -iname '*.keystore' -o -iname '*.mobileprovision' -o -iname '*keypair*' -o -iname '*wallet*' -o -iname '*.kdbx' -o -iname '*.gpg' \
+    -o -iname '*.tfstate*' -o -iname '*credentials*' -o -iname 'id_rsa*' -o -iname 'id_ed25519*' \
+    -o -iname '*.ipynb' -o -iname '*.csv' -o -iname '*.parquet' -o -iname '*.pkl' -o -iname '*.pt' -o -iname '*.pth' \
+    -o -iname '*.ckpt' -o -iname '*.safetensors' -o -iname '*.onnx' -o -iname '*.h5' -o -iname '*.duckdb' -o -iname '*.gguf' -o -iname '*.ggml' -o -iname '*.keras' \
+    -o -iname '*.joblib' -o -iname '*.tflite' -o -iname '*.mlmodel*' -o -iname '*.jsonl' -o -iname '*.tsv' -o -iname '*.feather' \
+    -o -iname '*.arrow' -o -iname '*.odt' -o -iname '*.ods' -o -iname '*.npy' -o -iname '*.npz' \
+    -o -iname '*.doc*' -o -iname '*.xls*' -o -iname '*.ppt*' -o -iname '*.pages' -o -iname '*.numbers' -o -iname '*.psd' \
+    -o -iname '*.sketch' -o -iname '*.fig' \) -print -quit 2>/dev/null || echo "$1"
+}
+
+holds_repository() { # your own work can lie in there: an editable install in .venv/src, for example. Yes also when unclear.
+  local found
+  found=$(find "$1" -mindepth 1 -name .git -print -quit 2>/dev/null) || return 0
+  [ -n "$found" ]
+}
+only_packages() { holds_repository "$1" || echo "$1"; }
+
+has_coverage() { # "coverage" is a common word: the folder must hold the report of a coverage tool
+  local name
+  for name in lcov.info lcov-report coverage-final.json coverage-summary.json clover.xml cobertura-coverage.xml .resultset.json; do
+    [ ! -e "$1/$name" ] || return 0
+  done
+  return 1
+}
+is_plain_build() {
+  local found
+  [ "${1##*/}" != coverage ] || has_coverage "$1" || return 1
+  found=$(treasure_in "$1") && [ -z "$found" ] && echo "$1"
+}
+
+lost_commits() { # how many commits would only the garbage of git still know if this checkout went? "?" if git cannot say
+  local dir="$1" gitdir="$2" branch="$3" common work hashes count
+  # Something else than a file under this name could keep us waiting.
+  [ ! -e "$gitdir/logs/HEAD" ] || [ -f "$gitdir/logs/HEAD" ] || { echo "?"; return; }
+  common=$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || { echo "?"; return; }
+  work=$(mktemp -d "$TMP/commits.XXXXXX")
+  # Where this checkout has been, except for what the history of a branch remembers too: those stay.
+  : >"$work/known"
+  if [ -d "$common/logs/refs/heads" ]; then
+    find "$common/logs/refs/heads" -type f -exec /usr/bin/awk '{print $1; print $2}' {} + >"$work/known" 2>/dev/null || { echo "?"; return; }
+  fi
+  if [ -e "$gitdir/logs/HEAD" ]; then
+    awk -v known="$work/known" '
+      BEGIN { while ((got = (getline h < known)) > 0) seen[h]; if (got < 0) exit 1 }
+      !($2 in seen) && $2 ~ /^[0-9a-f]+$/ && $2 !~ /^0+$/ && !mine[$2]++ {print $2}' "$gitdir/logs/HEAD" >"$work/hashes" 2>/dev/null || { echo "?"; return; }
+  else : >"$work/hashes"; fi
+  # More than fits in one question to git.
+  [ "$(wc -l <"$work/hashes")" -le 2000 ] || { echo "?"; return; }
+  hashes=$(tr '\n' ' ' <"$work/hashes")
+  # Without a branch the checkout itself holds its commits. What another branch of a server had may be gone there.
+  [ -n "$branch" ] || hashes="$hashes HEAD"
+  [ -n "${hashes// /}" ] || { echo 0; return; }
+  count=$(git -C "$dir" rev-list --ignore-missing --count $hashes --not --branches --glob='refs/remotes/*/HEAD' 2>/dev/null) || count="?"
+  if [ -n "$branch" ] && [ "$count" != 0 ]; then
+    count=$(git -C "$dir" rev-list --ignore-missing --count $hashes --not --branches --remotes 2>/dev/null) || count="?"
+  fi
+  echo "${count:-?}"
+}
+
+odd_setting() { # the first setting of the project itself that is not known to be harmless
+  local LC_ALL=C list scope entry name value
+  list=$(mktemp "$TMP/settings.XXXXXX")
+  # All settings, as plain bytes: a search for names could miss one with odd characters.
+  git -C "$1" config --list --show-scope -z >"$list" 2>/dev/null && [ -s "$list" ] || return 1
+  while IFS= read -r -d '' scope && IFS= read -r -d '' entry; do
+    case "$scope" in system | global | command) continue ;; esac
+    # The name is the first line, the value all the rest.
+    name=${entry%%$'\n'*}; value=${entry#*$'\n'}
+    # Many settings name a program that git starts, and new versions add some. So this lists the harmless ones.
+    # fsmonitor and hookspath are set to nothing at the top of this script.
+    case "$name" in
+      core.repositoryformatversion | core.filemode | core.bare | core.logallrefupdates | core.ignorecase | core.symlinks \
+        | core.precomposeunicode | core.autocrlf | core.eol | core.safecrlf | core.sparsecheckout | core.sparsecheckoutcone \
+        | core.hookspath | core.fsmonitor | core.untrackedcache | core.longpaths | core.quotepath | core.abbrev) ;;
+      user.name | user.email | user.useconfigonly | init.defaultbranch | extensions.* | branch.* | url.*.insteadof) ;;
+      remote.pushdefault | remote.*.url | remote.*.pushurl | remote.*.fetch | remote.*.push | remote.*.tagopt | remote.*.prune \
+        | remote.*.gh-resolved | remote.*.promisor | remote.*.partialclonefilter) ;;
+      pull.rebase | pull.ff | push.default | push.autosetupremote | fetch.prune | commit.gpgsign | tag.gpgsign | gc.auto \
+        | index.version | index.threads | feature.manyfiles | status.showuntrackedfiles) ;;
+      credential.*) ;; # only used with the network, which git may not use here
+      lfs.repositoryformatversion | lfs.url | lfs.*.access | lfs.*.locksverify | codex.*) ;;
+      filter.lfs.required) ;;
+      filter.lfs.clean | filter.lfs.smudge | filter.lfs.process)
+        case "$name=$value" in 'filter.lfs.clean=git-lfs clean -- %f' | 'filter.lfs.smudge=git-lfs smudge -- %f' \
+          | 'filter.lfs.process=git-lfs filter-process') ;; *) plain "$name"; return ;; esac ;;
+      *) plain "$name"; return ;;
+    esac
+  done <"$list"
+}
+
+hides_files() { # files that git was told not to look at, and that are there; yes also when git cannot say
+  local list entry
+  list=$(mktemp "$TMP/files.XXXXXX")
+  git -C "$1" ls-files -v -z >"$list" 2>/dev/null || return 0
+  while IFS= read -r -d '' entry; do
+    case "$entry" in [[:lower:]]\ *) return 0 ;; S\ *) [ ! -e "$1/${entry#S }" ] && [ ! -L "$1/${entry#S }" ] || return 0 ;; esac
+  done <"$list"
+  return 1
+}
+
+verdict() { # "may go", or why an extra checkout stays. Silence, as after a crash, never means that it may go.
+  local dir="$1" gitdir state line branch count
+  # $2=last: right before it goes, look through the packages in it too.
+  gitdir=$(git -C "$dir" rev-parse --absolute-git-dir 2>/dev/null) || { echo "that git cannot read"; return; }
+  case "$gitdir" in */worktrees/*) ;; *) echo "not an extra checkout"; return ;; esac
+  [ ! -e "$gitdir/locked" ] || { echo "locked"; return; }
+  ! in_use "$dir" || { echo "in use now"; return; }
+  [ -z "$(find "$gitdir" -maxdepth 2 \( -name HEAD -o -name index \) -mtime "-$DAYS" 2>/dev/null)" ] \
+    || { echo "changed in the last $DAYS days"; return; }
+  untouched_for "$DAYS" "$dir" && { [ "${2:-}" != last ] || untouched_for "$DAYS" "$dir" all; } \
+    || { echo "changed in the last $DAYS days"; return; }
+  for state in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG; do
+    [ ! -e "$gitdir/$state" ] || { echo "in the middle of a merge or rebase"; return; }
+  done
+  # git status would also look into repositories inside this one, with their settings.
+  [ ! -e "$dir/.gitmodules" ] && [ ! -e "$gitdir/modules" ] \
+    && state=$(git -C "$dir" ls-files -s 2>/dev/null | grep -c '^160000 '; [ "${PIPESTATUS[0]}" = 0 ]) && [ "$state" = 0 ] \
+    || { echo "with submodules"; return; }
+  state=$(odd_setting "$dir") || { echo "that git cannot read"; return; }
+  [ -z "$state" ] || { echo "with a git setting that could start a program: $state"; return; }
+  state=$(mktemp "$TMP/state.XXXXXX")
+  git -C "$dir" status --porcelain -z --ignored --untracked-files=normal --ignore-submodules=none >"$state" 2>/dev/null \
+    || { echo "that git cannot read"; return; }
+  while IFS= read -r -d '' line; do
+    case "$line" in
+      '!! '*) line=${line#'!! '}; line=${line%/}
+        made_again "${line##*/}" || { echo "with files that git ignores: $(plain "$line")"; return; }
+        case "${line##*/}" in node_modules | .venv)
+          ! holds_repository "$dir/$line" || { echo "with files that git ignores: a repository in $(plain "$line")"; return; }
+          continue ;;
+        esac
+        count=""; [ ! -d "$dir/$line" ] || count=$(treasure_in "$dir/$line") || count="$dir/$line"
+        [ -z "$count" ] || { echo "with files that git ignores: $(plain "${count#"$dir"/}")"; return; } ;;
+      *) echo "with uncommitted changes"; return ;;
+    esac
+  done <"$state"
+  # Files that git was told to stop watching.
+  ! hides_files "$dir" || { echo "with files that git does not watch"; return; }
+  branch=$(git -C "$dir" symbolic-ref -q HEAD)
+  count=$(lost_commits "$dir" "$gitdir" "$branch")
+  case "$count" in 0) ;; "?") echo "that git cannot read"; return ;; *) echo "with commits that are only on this Mac: $count"; return ;; esac
+  [ -n "$branch" ] || { echo "may go"; return; }
+  # The branch stays, but if it is the only place of its commits, someone may still want to work here.
+  count=$(git -C "$dir" rev-list --count HEAD --not --remotes 2>/dev/null) || { echo "that git cannot read"; return; }
+  [ "$count" != 0 ] || { echo "may go"; return; }
+  # Not pushed. Fine if another branch holds the same commits.
+  count=$(git -C "$dir" rev-list --count HEAD --not --remotes "--exclude=${branch#refs/heads/}" --branches 2>/dev/null) \
+    || { echo "that git cannot read"; return; }
+  if [ "$count" = 0 ]; then echo "may go"; else echo "with commits that are only on this Mac: $count"; fi
+}
+judge() {
+  local why
+  why=$(verdict "$1") && [ -n "$why" ] || why="that git cannot read"
+  printf '%s\t%s\n' "$1" "$why"
+}
+
+untouched_for() { # untouched_for DAYS FOLDER [all]: no file in it changed. Packages count only with "all".
+  local out skip=(-name node_modules -o -name .venv -o)
+  [ "${3:-}" != all ] || skip=()
+  # Files only: the date of a folder also changes when janitor clears something in it.
+  out=$(find "$2" \( ${skip[@]+"${skip[@]}"} -name .git \) -prune -o -type f -mtime "-$1" -print -quit 2>/dev/null) && [ -z "$out" ]
+}
+is_untouched() { ! untouched_for "$IDLE_DAYS" "$1" || echo "$1"; }
+
+still_fits() { # the rules of the project areas, asked again for one folder; else sets WHY
+  local top
+  WHY="git cannot read the project"
+  top=$(git -C "${2%/*}" rev-parse --show-toplevel 2>/dev/null) || return 1
+  git -C "$top" check-ignore -q -- "$2" 2>/dev/null || return 1
+  top=$(git -C "$top" --literal-pathspecs ls-files -- "$2" 2>/dev/null) && [ -z "$top" ] || return 1
+  top=$(git -C "${2%/*}" rev-parse --show-toplevel)
+  WHY="changed or in use since the scan"
+  case "$1" in *-packages | python) ! holds_repository "$2" || return 1 ;; esac
+  case "$1" in
+    idle-packages) quiet_checkout "$top" "$IDLE_DAYS" && untouched_for "$IDLE_DAYS" "$top" && ! changed_lately "$2" "$IDLE_DAYS" ;;
+    worktree-packages) quiet_checkout "$top" "$DAYS" && ! changed_lately "$2" "$DAYS" ;;
+    python) ! in_use "${2%/*}" && ! changed_lately "$2" "$DAYS" ;;
+    *) ! in_use "${2%/*}" && ! changed_lately "$2" "$DAYS" && [ -n "$(is_plain_build "$2")" ] ;;
+  esac
+}
+
+can_reinstall() { # top<TAB>folder lines whose packages are written down in the project
+  local top path parent
+  while IFS=$'\t' read -r top path; do
+    parent=${path%/*}
+    case "$path" in
+      */.venv) ls "$parent"/{uv.lock,poetry.lock,Pipfile.lock,pdm.lock} 2>/dev/null | grep -q . || continue ;;
+      *) ls {"$parent","$top"}/{package-lock.json,yarn.lock,pnpm-lock.yaml,bun.lock,bun.lockb} 2>/dev/null \
+        | grep -q . || continue ;;
+    esac
+    printf '%s\t%s\n' "$top" "$path"
+  done
+}
+
+look_projects() { # writes list-AREA for the project areas among its arguments
+  local OWNED path area
+  find_folders
+  if has_word "$*" rust || has_word "$*" python || has_word "$*" reports; then
+    (
+      OWNED="$TMP/owned-builds"
+      named 'target|test-results|playwright-report|coverage|\.mypy_cache|\.ruff_cache|\.pytest_cache|\.tox|\.nox|__pycache__' \
+        | while IFS= read -r path; do
+          [ "${path##*/}" != target ] || [ -e "${path%/*}/Cargo.toml" ] && echo "$path"
+        done | owned >"$OWNED"
+      # A program works in the project itself, not in its build folder.
+      ignored | quiet "$DAYS" | not_busy parent >"$TMP/builds"
+      fitting python <"$TMP/builds" | in_parallel only_packages >"$TMP/list-python"
+      for area in rust reports; do fitting "$area" <"$TMP/builds" | in_parallel is_plain_build >"$TMP/list-$area"; done
+    ) &
+  fi
+  if has_word "$*" worktrees || has_word "$*" worktree-packages; then
+    (
+      if has_word "$*" worktrees; then
+        {
+          awk -F'\t' '$3 == "worktree" {print $1}' "$TMP/checkouts" | in_parallel judge >"$TMP/verdicts"
+          awk -F'\t' '$2 == "may go" {print $1}' "$TMP/verdicts" | fitting worktrees >"$TMP/list-worktrees"
+          awk -F'\t' '$2 != "may go"' "$TMP/verdicts" >"$TMP/kept-worktrees"
+        } &
+      fi
+      quiet_checkouts worktree "$DAYS" >"$TMP/old-worktrees"
+      OWNED="$TMP/owned-worktrees"
+      named 'node_modules|\.venv' | owned | only_in "$TMP/old-worktrees" | can_reinstall >"$OWNED"
+      ignored | fitting worktree-packages | in_parallel only_packages >"$TMP/list-worktree-packages"
+      wait
+    ) &
+  fi
+  if has_word "$*" idle-packages; then
+    (
+      OWNED="$TMP/owned-idle"
+      quiet_checkouts main "$IDLE_DAYS" >"$TMP/idle"
+      named 'node_modules|\.venv' | owned | only_in "$TMP/idle" | can_reinstall >"$TMP/idle-found"
+      cut -f1 "$TMP/idle-found" | sort -u | in_parallel is_untouched >"$TMP/untouched"
+      only_in "$TMP/untouched" <"$TMP/idle-found" >"$OWNED"
+      ignored | fitting idle-packages | in_parallel only_packages >"$TMP/list-idle-packages"
+    ) &
+  fi
+  wait
+}
+PROJECT_AREAS="rust python reports worktrees worktree-packages idle-packages"
+
+# ---- installers
+
+squash() { LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -cd 'a-z0-9'; }
+
+installer_key() { # "Some App-1.2.3-mac-arm64.dmg" -> "someapp"
+  basename "$1" | sed -E 's/\.[A-Za-z]+$//; s/ \([0-9]+\)$//; s/[-_ ]v?[0-9]+([._-][0-9]+)*([-_ .].*)?$//' \
+    | sed -E -e ':a' -e 's/[-_ .](macos|mac|osx|darwin|arm64|aarch64|x64|x86_64|intel|apple|silicon|universal|installer|setup|latest|stable)$//I' -e 'ta' \
+    | squash
+}
+
+list_installers() { # the app must have been put in place after the download
+  local file key app name top got
+  for app in /Applications/*.app /Applications/*/*.app "$HOME/Applications"/*.app; do
+    [ -d "$app" ] && echo "$(basename "$app" .app | squash)|$(stat -f %c "$app")"
+  done >"$TMP/apps"
+  hdiutil info 2>/dev/null | sed -n 's/^image-path *: //p' >"$TMP/mounted"
+  find "$HOME/Downloads" -maxdepth 2 -name '*[[:cntrl:]]*' -prune -o -type f \( -iname '*.dmg' -o -iname '*.pkg' -o -iname '*.mpkg' \
+    -o -iname '*.xip' -o -iname '*.zip' \) -print 2>/dev/null | while IFS= read -r file; do
+    name="$file"
+    case "$file" in *.[zZ][iI][pP])
+      # unzip takes the name for a pattern, and could open another file.
+      case "$file" in *[][*?\\]*) continue ;; esac
+      # A zip counts only if it holds one app and nothing else.
+      # Names in a zip can be in any encoding, so read them as plain bytes.
+      top=$(unzip -Z1 "$file" 2>/dev/null | LC_ALL=C cut -d/ -f1 | LC_ALL=C grep -vx __MACOSX | LC_ALL=C sort -u)
+      case "$top" in *$'\n'*) continue ;; *.app) name="$top" ;; *) continue ;; esac ;;
+    esac
+    case "$name" in *.app) key=$(basename "$name" .app | squash) ;; *) key=$(installer_key "$name") ;; esac
+    [ "${#key}" -ge 2 ] || continue
+    grep -qxF "$file" "$TMP/mounted" && continue
+    got=$(stat -f '%B %m' "$file" | awk '{print ($1 > $2) ? $1 : $2}')
+    awk -F'|' -v k="$key" -v t="$got" '$1 == k && $2 >= t {f=1} END{exit !f}' "$TMP/apps" && echo "$file"
+  done
+}
+
+# ---- IDEs
+
+older_versions() { # PyCharm2025.1 and PyCharm2026.2 in folder $1: prints the first, if it is quiet
+  local path name product newest list
+  [ -d "$1" ] || return
+  list=$(mktemp "$TMP/versions.XXXXXX")
+  find "$1" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sed 's|.*/||' | grep -E "^$2[0-9]{4}\.[0-9]+(\.[0-9]+)*$" >"$list"
+  while IFS= read -r name; do
+    product=${name%%[0-9]*}
+    newest=$(grep -E "^$product[0-9]" "$list" | sort -V | tail -1)
+    [ "$name" != "$newest" ] || continue
+    path="$1/$name"
+    # Its own date changes when something in it is cleared, so ask what is in it.
+    find "$path" -mindepth 1 -maxdepth 1 2>/dev/null | while IFS= read -r newest; do
+      ! changed_lately "$newest" "$IDLE_DAYS" || echo x
+    done | grep -q x || echo "$path"
+  done <"$list"
+}
+
+list_ide() { # vendor folder, product names: what older versions can build again
+  local dir channel
+  older_versions "$LIB/Logs/$1" "$2"
+  # The cache folder also holds the local history of your files: that part is in old-ide-settings.
+  older_versions "$LIB/Caches/$1" "$2" | while IFS= read -r dir; do
+    find "$dir" -mindepth 1 -maxdepth 1 -type d ! -name LocalHistory
+  done
+  [ "$1" = JetBrains ] || return 0
+  # Toolbox keeps the builds it replaced, to go back to them.
+  find "$APPS/JetBrains/Toolbox/apps" -mindepth 2 -maxdepth 2 -type d -name 'ch-*' 2>/dev/null \
+    | while IFS= read -r channel; do
+      find "$channel" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' ! -name '*.plugins' | sort -V | sed '$d'
+    done | not_busy | quiet "$IDLE_DAYS"
+}
+
+list_old_ide_settings() {
+  local vendor product dir
+  for vendor in JetBrains Google; do
+    product='[A-Za-z]+'; [ "$vendor" = JetBrains ] || product='AndroidStudio[A-Za-z]*'
+    older_versions "$APPS/$vendor" "$product"
+    older_versions "$LIB/Caches/$vendor" "$product" | while IFS= read -r dir; do
+      [ -d "$dir/LocalHistory" ] && echo "$dir/LocalHistory"
+    done
+  done
+}
+
+editor() { echo "$EDITORS" | awk -F'|' -v a="$1" -v n="$2" '$1 == a {print $n}'; }
+app_name() { editor "$1" 2 | cut -d';' -f1; }
+app_open() { # by the paths of all programs; pgrep would leave out an editor whose terminal runs janitor
+  editor "$1" 2 | tr ';' '\n' | sed 's|.*|/&.app/Contents/MacOS/|' >"$TMP/app-$1"
+  ps -axo comm= | grep -F -f "$TMP/app-$1" >/dev/null
+}
+runs_now() { ps -axo comm= | sed 's|.*/||' | grep -xE "$1" >/dev/null; }
+
+obstacle() { # why an area cannot go right now
+  local app="${1%-history}"
+  case "$1" in
+    cargo) ! runs_now 'cargo|rustc|rust-analyzer' || echo "cargo or rust-analyzer is running" ;;
+    go) ! runs_now 'go|gopls' || echo "go or gopls is running" ;;
+    trash) [ ! -d "$HOME/.Trash" ] || ls "$HOME/.Trash" >/dev/null 2>&1 || echo "hidden: allow Full Disk Access for this terminal" ;;
+    *) [ -z "$(editor "$app" 2)" ] || ! app_open "$app" || echo "quit $(app_name "$app") first" ;;
+  esac
+  return 0
+}
+
+list_editor() {
+  local dir name
+  dir=$(editor "$1" 3)
+  [ -z "$dir" ] || while IFS= read -r name; do
+    [ -d "$APPS/$dir/$name" ] && echo "$APPS/$dir/$name"
+  done <<<"$APP_CACHES"
+  dir=$(editor "$1" 5)
+  [ -z "$dir" ] || [ ! -d "$LIB/Caches/$dir" ] || echo "$LIB/Caches/$dir"
+}
+
+is_gone() { # really gone: not hidden by the privacy settings, and not on a disk that is not plugged in now
+  local up="$1"
+  while [ ! -e "$up" ]; do
+    # A link that leads nowhere.
+    [ ! -L "$up" ] || return 1
+    up=$(dirname "$up")
+  done
+  [ "$up" != "$1" ] || return 1
+  case "$(real "$up")/" in "$HOME"/*) ;; *) return 1 ;; esac
+  # An empty folder can be the place where a disk or server appears.
+  [ -n "$(ls -A "$up" 2>/dev/null)" ]
+}
+
+list_gone_projects() { # folders in home that are gone; other disks may only be unplugged
+  local support file url
+  echo "$EDITORS" | cut -d'|' -f3 | grep . | while IFS= read -r support; do
+    for file in "$APPS/$support/User/workspaceStorage"/*/workspace.json; do
+      [ -f "$file" ] || continue
+      url=$(plutil -extract folder raw -o - "$file" 2>/dev/null || plutil -extract workspace raw -o - "$file" 2>/dev/null) || continue
+      case "$url" in file:///*) ;; *) continue ;; esac
+      url=${url#file://}
+      url=$(printf '%b' "${url//%/\\x}")
+      case "$url" in "$LIB/"*) ;; "$HOME"/*) is_gone "$url" && ! is_excluded "$url" && dirname "$file" ;; esac
+    done
+  done
+}
+
+has_app() { # by the usual places, else by Spotlight
+  [ -d "/Applications/$1.app" ] || [ -d "$HOME/Applications/$1.app" ] \
+    || [ -n "$(mdfind "kMDItemFSName == '$1.app'" 2>/dev/null | head -1)" ]
+}
+
+list_gone_editors() {
+  local app dots
+  echo "$EDITORS" | while IFS='|' read -r _ app _ dots _; do
+    [ -n "$dots" ] && [ -d "$HOME/$dots/extensions" ] || continue
+    has_app "$app" || echo "$HOME/$dots/extensions"
+  done
+}
+
+# ---- coding agents
+
+list_agent_versions() {
+  local root link keep newest path
+  echo "$VERSIONS" | while IFS='|' read -r root link; do
+    [ -d "$root" ] || continue
+    [ ! -L "$root" ] && [ "$(real "$root")" = "$root" ] || continue
+    keep=""
+    if [ -n "$link" ]; then
+      # Without knowing which version is in use, leave them all.
+      keep=$(readlink -f "$link" 2>/dev/null) || continue
+      case "$keep" in "$root"/*) ;; *) continue ;; esac
+    # The app's virtual machine can use a version that we do not see in use.
+    elif app_open claude-app; then continue; fi
+    newest=$(find "$root" -mindepth 1 -maxdepth 1 -name '[0-9]*' | sort -V | tail -1)
+    find "$root" -mindepth 1 -maxdepth 1 -name '[0-9]*' | while IFS= read -r path; do
+      case "$keep/" in "$path"/*) continue ;; esac
+      [ "$path" = "$newest" ] || echo "$path"
+    done
+  done | not_busy | quiet "$DAYS"
+}
+
+list_agent_caches() { # the folders stay: a running agent may write to them
+  local dir
+  echo "$AGENT_CACHES" | while IFS= read -r dir; do
+    [ -d "$dir" ] && find "$dir" -mindepth 1 -maxdepth 1 2>/dev/null
+  done | not_busy | quiet "$DAYS"
+}
+
+list_agent_temp() {
+  find "$AGENT_TMP" -mindepth 2 -maxdepth 2 -type d -mtime "+$DAYS" 2>/dev/null \
+    | not_busy | quiet "$DAYS"
+}
+
+find_agents() { # name|installed or data only|folders
+  local name cmd app dirs dir found state
+  echo "$AGENTS" | while IFS='|' read -r name cmd app dirs; do
+    found=""; state="data only"
+    while IFS= read -r dir; do [ -d "$HOME/$dir" ] && found="$found;$HOME/$dir"; done <<<"$(echo "$dirs" | tr ';' '\n')"
+    if [ -n "$cmd" ] && have "$cmd"; then state=installed
+    elif [ -n "$app" ] && { [ -d "/Applications/$app.app" ] || [ -d "$HOME/Applications/$app.app" ]; }; then state=installed; fi
+    [ -n "$found" ] || [ "$state" = installed ] && echo "$name|$state|${found#;}"
+  done
+}
+
+agents() {
+  local n=0 name state dirs
+  workspace
+  find_agents >"$TMP/agents"
+  say "Measuring..."
+  while IFS='|' read -r name state dirs; do
+    n=$((n + 1))
+    { echo "$(echo "$dirs" | tr ';' '\n' | grep . | tr '\n' '\0' | xargs -0 /usr/bin/du -sk -I worktrees -I extensions 2>/dev/null \
+      | awk "$MB")|$name|$state|$dirs"; } >"$TMP/agent-$n" &
+  done <"$TMP/agents"
+  wait
+  say ""
+  title "Coding agents" "" "$(wc -l <"$TMP/agents" | tr -d ' ') found on this Mac"
+  cat "$TMP"/agent-* 2>/dev/null | sort -t'|' -k1,1nr | while IFS='|' read -r mb name state dirs; do
+    line "•" "$name" "$mb" "$(printf '%-10s %s' "$state" "$DIM$(echo "$dirs" | sed "s|$HOME|~|g; s|;|, |g")$OFF")"
+  done
+  printf '\nThis is all they store, chats and settings too. janitor never touches those. It clears old versions,\n'
+  echo "caches and logs, and work files of old Claude sessions after a yes of its own: janitor clean agents"
+}
+
+# ---- what an area holds
+
+list_large() { # "MB<tab>path" of big files in the usual folders
+  local folder
+  for folder in Downloads Desktop Documents Movies Music Pictures; do
+    find "$HOME/$folder" \( -name .git -o -name node_modules -o -name .venv -o -name target -o -name '*.app' \
+      -o -name '*.photoslibrary' -o -name '*[[:cntrl:]]*' \) -prune -o -type f -size "+$((BIG_MB * 1000000))c" ! -name '*[[:cntrl:]]*' -print 2>/dev/null
+  done | allowed | each_size | sort -rn | awk -F'\t' '{printf "%d\t%s\n", $1 * 1024 / 1000000, $2}'
+}
+
+list_npx() { find "$HOME/.npm/_npx" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | not_busy | quiet "$DAYS"; }
+
+list_cargo() { # not git/db: a git repository can disappear from the internet
+  local dir
+  for dir in registry/cache registry/src git/checkouts; do [ -d "$CARGO/$dir" ] && echo "$CARGO/$dir"; done
+}
+
+list_updaters() {
+  {
+    find "$LIB/Caches" "$APPS/Caches" -mindepth 1 -maxdepth 1 -type d \( -name '*-updater' -o -name '*.ShipIt' \)
+    find "$LIB/Caches" -mindepth 2 -maxdepth 2 -type d -iname updates ! -path '*/com.apple.*'
+  } 2>/dev/null | not_busy | quiet "$DAYS"
+}
+
+list_app_caches() { # what no other area knows, from 10 MB on
+  find "$LIB/Caches" -mindepth 1 -maxdepth 1 -type d ! -name 'com.apple.*' ! -name CloudKit ! -name GeoServices \
+    ! -name '*-updater' ! -name '*.ShipIt' ! -name Homebrew ! -name pip ! -name node-gyp ! -name go-build \
+    ! -name JetBrains ! -name Google ! -name BraveSoftware ! -name 'Microsoft Edge' ! -name Comet ! -name Firefox \
+    ! -name Codex ! -name claude-cli-nodejs 2>/dev/null | not_busy \
+    | each_size | awk -F'\t' '$1 >= 10240 {print $2}' | quiet "$IDLE_DAYS"
+}
+
+paths() { # what an area would delete, one path a line
+  local file="$TMP/list-$1"
+  has_word "$PROJECT_AREAS" "$1" || [ -e "$file" ] || case "$1" in
+    installer-files) list_installers ;;
+    npx) list_npx ;;
+    cargo) list_cargo ;;
+    updaters) list_updaters ;;
+    app-caches) list_app_caches ;;
+    trash) find "$HOME/.Trash" -mindepth 1 -maxdepth 1 ! -name .DS_Store 2>/dev/null ;;
+    jetbrains) list_ide JetBrains '[A-Za-z]+' ;;
+    android-studio) list_ide Google 'AndroidStudio[A-Za-z]*' ;;
+    old-ide-settings) list_old_ide_settings ;;
+    xcode) find "$LIB/Developer/Xcode/DerivedData" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | quiet "$DAYS" ;;
+    gone-projects) list_gone_projects ;;
+    gone-editors) list_gone_editors ;;
+    cursor-history) [ -d "$APPS/Cursor/snapshots" ] && echo "$APPS/Cursor/snapshots" ;;
+    agent-versions) list_agent_versions ;;
+    agent-caches) list_agent_caches ;;
+    agent-temp) list_agent_temp ;;
+    *) list_editor "$1" ;;
+  esac | fitting "$1" | allowed >"$file"
+  cat "$file" 2>/dev/null
+}
+TOOL_AREAS="uv pip npm go homebrew docker-cache docker-images"
+
+command_of() { # what clears an area that a tool looks after
+  case "$1" in
+    uv) echo "uv cache prune" ;;
+    pip) echo "python3 -I -m pip cache purge" ;;
+    npm) echo "npm cache clean --force" ;;
+    go) echo "go clean -cache -modcache" ;;
+    homebrew) echo "brew cleanup -s" ;;
+    docker-cache) echo "docker builder prune -f" ;;
+    docker-images) echo "docker image prune -af --filter until=$((DAYS * 24))h" ;;
+  esac
+}
+
+docker_mb() { # what Docker says it can free of one kind
+  awk -F'|' -v t="$1" '
+    $1 == t { n = $2 + 0; u = $2; sub(/^[0-9.]+/, "", u)
+      print int(u ~ /^GB/ ? n * 1000 : u ~ /^MB/ ? n : u ~ /^TB/ ? n * 1000000 : 0) }' "$TMP/docker"
+}
+
+measure() { # area -> "MB|area|number of folders|remark|state"
+  local area="$1" mb=0 count="" remark="" state="" why
+  case "$area" in
+    uv) if have uv; then
+        mb=$(uv cache size --preview-features cache-size 2>/dev/null | awk '/^[0-9]+$/ {print int($1 / 1000000)}')
+        [ -n "$mb" ] || mb=$(uv cache dir | size)
+        remark="uv clears only what it no longer needs"; state=upto
+      fi ;;
+    pip) mb=$(echo "$LIB/Caches/pip" | size) ;;
+    npm) mb=$(printf '%s\n' "$HOME/.npm/_cacache" "$LIB/Caches/node-gyp" | size) ;;
+    go) ! have go || mb=$(go env GOCACHE GOMODCACHE 2>/dev/null | size) ;;
+    homebrew) mb=$(echo "$LIB/Caches/Homebrew" | size); remark="Homebrew clears only old downloads and versions"; state=upto ;;
+    docker-cache) mb=$(docker_mb 'Build Cache'); state=upto ;;
+    docker-images) mb=$(docker_mb Images); state=upto ;;
+    *)
+      paths "$area" >/dev/null
+      count=$(wc -l <"$TMP/list-$area" | tr -d ' ')
+      if [ "$area" = worktrees ] && [ -e "$TMP/each-worktree-packages" ]; then size_checkouts
+      else each_size <"$TMP/list-$area"; fi | sort -rn >"$TMP/each-$area"
+      mb=$(awk "$MB" "$TMP/each-$area") ;;
+  esac
+  why=$(obstacle "$area")
+  [ -z "$why" ] || { remark="$why"; state=blocked; }
+  echo "${mb:-0}|$area|$count|$remark|$state"
+}
+
+size_checkouts() { # like each_size, but the packages in them were measured already
+  local rest="$TMP/rest-packages"
+  cut -f2 "$TMP/each-worktree-packages" >"$TMP/known-packages"
+  named 'node_modules|\.venv' | owned | only_in "$TMP/list-worktrees" | cut -f2 \
+    | awk -v known="$TMP/known-packages" 'BEGIN { while ((getline l < known) > 0) k[l] } !($0 in k)' | each_size >"$rest"
+  tr '\n' '\0' <"$TMP/list-worktrees" | xargs -0 -P8 -n4 /usr/bin/du -sk -I node_modules -I .venv 2>/dev/null \
+    | awk -F'\t' -v a="$TMP/each-worktree-packages" -v b="$rest" '
+      BEGIN { while ((getline l < a) > 0) { split(l, f, "\t"); kb[f[2]] = f[1] }
+              while ((getline l < b) > 0) { split(l, f, "\t"); kb[f[2]] = f[1] } }
+      { own[$2] = $1 }
+      END { for (p in kb) { up = p; while (sub(/\/[^\/]*$/, "", up) && up != "") if (up in own) { own[up] += kb[p]; break } }
+            for (w in own) print own[w] "\t" w }'
+}
+
+measure_docker() {
+  local area
+  docker system df --format '{{.Type}}|{{.Reclaimable}}' >"$TMP/docker" 2>/dev/null \
+    || [ ! -d "$HOME/.docker" ] || echo "Docker is not running" >"$TMP/docker-off"
+  for area in "$@"; do measure "$area" >"$TMP/row-$area"; done
+}
+
+look() { # find and measure these areas side by side
+  local area projects="" docker="" tools=""
+  for area in "$@"; do
+    if has_word "$PROJECT_AREAS" "$area"; then projects="$projects $area"
+    else case "$area" in docker-*) docker="$docker $area" ;; *) tools="$tools $area" ;; esac; fi
+  done
+  for area in $tools; do measure "$area" >"$TMP/row-$area" & done
+  [ -z "$docker" ] || measure_docker $docker &
+  if [ -n "$projects" ]; then
+    {
+      look_projects $projects
+      for area in $projects; do case "$area" in worktree*) ;; *) measure "$area" >"$TMP/row-$area" & ;; esac; done
+      # In this order: the size of a checkout uses the sizes of the packages in it.
+      for area in worktree-packages worktrees; do ! has_word "$projects" "$area" || measure "$area" >"$TMP/row-$area"; done
+      wait
+    } &
+  fi
+}
+rows() { local area; for area in "$@"; do cat "$TMP/row-$area"; done; }
+total() { awk -F'[|\t]' '{s+=$1} END{print s+0}' "$@"; }
+sum_of() { # sum_of STATE AREA...: MB of the rows in this state ("any": all). A folder inside another one counts once.
+  local want="$1" area mb count state files=() tools=0
+  shift
+  for area in "$@"; do
+    IFS='|' read -r mb _ count _ state <"$TMP/row-$area"
+    [ "$want" = any ] || [ "$want" = "$state" ] || continue
+    if [ -n "$count" ]; then [ ! -s "$TMP/each-$area" ] || files+=("$TMP/each-$area"); else tools=$((tools + mb)); fi
+  done
+  [ ${#files[@]} -gt 0 ] || { echo "$tools"; return; }
+  cat "${files[@]}" | awk -F'\t' -v tools="$tools" '
+    { kb[$2] = $1 }
+    END { for (p in kb) { up = p; inside = 0
+        while (sub(/\/[^\/]*$/, "", up) && up != "") if (up in kb) { inside = 1; break }
+        if (!inside) all += kb[p] }
+      print tools + int((all * 1024 + 999999) / 1000000) }'
+}
+
+# ---- the screen
+
+SWEEPER="" # the process that moves the broom
+SAID=""    # what stands in the line now
+say() { # what takes a while, in one line of its own; "" takes the line away again
+  local tries=0 room
+  [ -t 2 ] || return 0
+  if [ -n "$SWEEPER" ]; then
+    kill "$SWEEPER" 2>/dev/null
+    # Wait until it is gone, or it could still write into the results.
+    while kill -0 "$SWEEPER" 2>/dev/null && [ "$tries" -lt 50 ]; do tries=$((tries + 1)); sleep 0.02; done
+    SWEEPER=""
+    printf '\033[?25h' >&2
+  fi
+  if [ "${TERM:-dumb}" = dumb ]; then [ -z "$1" ] || echo "$1" >&2; return 0; fi
+  [ -z "$SAID" ] || printf '\r\033[K' >&2
+  SAID="$1"
+  [ -n "$1" ] || return 0
+  room=$(($(storage_columns) - 1))
+  if [ -n "${NO_COLOR:-}" ] || [ ! -t 1 ] || [ "$room" -lt 12 ]; then printf '%s' "${1:0:room}" >&2; return 0; fi
+  # Started from a shell of its own, so that "wait" does not wait for the broom.
+  SWEEPER=$(sweep "$1" "$room" >/dev/null & echo $!)
+}
+
+sweep() { # sweep TEXT ROOM: a broom clears the dust from left to right, then walks back
+  local text="" at=0 step=1 cells=5 before after
+  # The broom takes two columns, and so does a speck of dust with its space.
+  [ "$2" -lt 20 ] || text="  ${1:0:$(($2 - 14))}"
+  printf '\033[?25l' >&2
+  # Without its parent it ends by itself.
+  while kill -0 $$ 2>/dev/null; do
+    before=$(printf "%$((at * 2))s" ""); after=$(printf "%$(((cells - at) * 2))s" "")
+    [ "$step" = -1 ] || after=${after//  / ·}
+    printf '\r%s🧹%s%s\033[K' "$before" "$after" "$text" >&2
+    sleep 0.15
+    if [ "$at" = "$cells" ]; then step=-1; fi
+    at=$((at + step))
+    if [ "$at" -lt 0 ]; then at=0; step=1; fi
+  done
+}
+group_title() {
+  case "$1" in ides) echo IDEs ;; *) echo "$(echo "${1%"${1#?}"}" | tr '[:lower:]' '[:upper:]')${1#?}" ;; esac
+}
+size_or_dash() { if [ "${1:-0}" = 0 ]; then echo -; else human "$1"; fi; }
+
+# Titles and lines share one column for the size.
+title() { # TITLE MB REMARK
+  printf '\n%s%-22s %9s%s%s\n' "$BOLD" "$1" "$2" "$OFF" "${3:+   $DIM$3$OFF}"
+}
+line() { # MARK NAME MB TEXT REMARK STATE
+  local size
+  size=$(size_or_dash "$3")
+  # Only part of it will go, and only the tool knows how much.
+  [ "${6:-}" != upto ] || size="< $size"
+  printf '  %s %-18s %9s   %s%s\n' "$1" "$2" "$size" "$4" "${5:+   $YELLOW$5$OFF}"
+}
+
+table() { # rows on stdin, largest first
+  local mb area count remark mark state
+  sort -t'|' -k1,1nr | while IFS='|' read -r mb area count remark state; do
+    case "$remark" in hidden:*) count="" ;; *) [ "$mb" != 0 ] || [ "${count:-0}" != 0 ] || continue ;; esac
+    mark="$DOT"; [ "$(about "$area" 3)" = + ] && [ "$state" != blocked ] || mark="$RING"
+    # Only what is in the way is worth a remark here; the rest is in "janitor help AREA".
+    [ "$state" = blocked ] || remark=""
+    # Less than a megabyte, but not nothing.
+    [ "$mb" != 0 ] || [ -z "$count" ] || mb=1
+    line "$mark" "$area" "$mb" "$(about "$area" 4)" "$remark" "$state"
+  done
+}
+
+groups() { # the rows of these areas under numbered titles; the numbers stay the same from scan to scan
+  local kind area mine out note n=0
+  for kind in $KINDS; do
+    n=$((n + 1)); mine=""; note=""
+    for area in $(names "" "$kind"); do has_word "$*" "$area" && mine="$mine $area"; done
+    [ -n "$mine" ] || continue
+    out=$(rows $mine | table)
+    [ "$kind" != containers ] || [ ! -s "$TMP/docker-off" ] || note="$OFF$YELLOW$(cat "$TMP/docker-off")"
+    title "$n. $(group_title "$kind")" "$(size_or_dash "$(sum_of any $mine)")" "$note"
+    [ -z "$out" ] || echo "$out"
+  done
+}
+
+plain_table() { # "MB|name|text", largest first
+  sort -t'|' -k1,1nr | while IFS='|' read -r mb name text; do [ "$mb" = 0 ] || line "$KEEP" "$name" "$mb" "$text"; done
+}
+large_table() { # "MB<tab>path" on stdin, by folder and file
+  local mb path folder
+  while IFS=$'\t' read -r mb path; do
+    path=$(plain "${path#"$HOME/"}"); folder=${path%%/*}
+    line "$KEEP" "$folder" "$mb" "$(shorten "${1:-1000}" "${path#*/}")"
+  done
+}
+
+measure_kept() { [ -e "$1" ] && echo "$(echo "$1" | size)|$2|$3"; }
+
+hidden() { # folders the privacy settings keep from us
+  local path
+  { roots; printf '%s\n' "$HOME/Downloads" "$HOME/Documents"; } | while IFS= read -r path; do
+    [ -d "$path" ] && ! ls "$path" >/dev/null 2>&1 && tilde "$path"
+  done
+}
+
+# ---- the storage bar, with the totals that System Settings shows
+
+STORAGE_CACHE="$STATE/storage.tsv"
+STORAGE_FRESH=3600 # seconds for which a measured part is good enough
+
+# segment|letter without colours|256-colour|name. The colours keep apart on dark, on light and for the colour-blind.
+STORAGE_SEGMENTS="apps|A|160|Applications
+docs|D|32|Documents
+dev|V|64|Developer
+ai|I|92|AI agents, models
+ios|S|136|iOS files
+media|M|163|Media
+library|L|166|Library and home
+macos|O|241|macOS
+rest|?|246|The rest
+purgeable|/|245|Purgeable
+free|-|245|Free now"
+
+# part|segment|folders, split by ";". A folder that lies in another one counts only for its own part.
+# The quick parts come first, so that a short time limit still measures most of them.
+STORAGE_PARTS="apps|apps|/Applications;~/Applications
+documents|docs|~/Downloads;~/Desktop;~/Documents
+media|media|~/Movies;~/Music;~/Pictures
+models|ai|~/.ollama;~/.lmstudio;~/.cache/huggingface;~/.cache/torch;~/.unsloth
+simulators|ios|/Library/Developer/CoreSimulator;~/Library/Developer/CoreSimulator;~/Library/iTunes
+home|library|~
+library|library|~/Library
+tools|dev|/opt;/usr/local;/Library/Developer;~/Library/Developer;~/.npm;~/.nvm;~/.cargo;~/.rustup;~/.docker;~/.orbstack;~/.colima;~/.lima;~/.gradle;~/.m2;~/.pyenv;~/.rbenv;~/.bun;~/.deno;~/.pnpm-store;~/.yarn;~/.vscode;~/.julia;~/go;~/node_modules;~/Library/pnpm;~/.local/share/uv;~/.local/share/mise;~/.local/share/containers;~/.cache/uv;~/.cache/pre-commit;~/Library/Caches/Homebrew;~/Library/Caches/pip;~/Library/Caches/go-build;~/Library/Caches/node-gyp;~/Library/Caches/Yarn;~/Library/Caches/pnpm;~/Library/Caches/ms-playwright;~/Library/Caches/JetBrains;~/Library/Caches/Google/AndroidStudio;~/Library/Android;~/Library/Application Support/JetBrains;~/Library/Application Support/Code
+code|dev|
+agents|ai|
+agent-work|ai|"
+
+# What macOS keeps from programs without Full Disk Access. Reading some of these would open a question
+# ("would like to access data from other apps"), so without that access janitor does not even try.
+STORAGE_GUARDED="containers|library|~/Library/Containers;~/Library/Group Containers;~/Library/Daemon Containers
+cloud|library|~/Library/CloudStorage;~/Library/Mobile Documents
+backups|ios|~/Library/Application Support/MobileSync
+mail|library|~/Library/Mail;~/Library/Messages;~/Library/Safari;~/Library/Calendars;~/Library/Reminders;~/Library/Photos;~/Library/Application Support/AddressBook;~/Library/Application Support/CallHistoryDB;~/Library/Application Support/com.apple.TCC
+trash|library|~/.Trash"
+
+within() { # within SECONDS COMMAND...: ends it when the time is up
+  if [ -x /usr/bin/perl ]; then /usr/bin/perl -e 'alarm shift; exec @ARGV' "$@"; else shift; "$@"; fi
+}
+gigabytes() { # bytes as System Settings and the Finder count them: 1 GB = 1000 MB
+  LC_ALL=C awk -v b="${1:-0}" -v d="${2:-1}" 'BEGIN { if (b >= 1e9) printf "%." d "f GB", b / 1e9; else printf "%d MB", b / 1e6 }'
+}
+
+storage_space() { # total, used, available, free now and purgeable in bytes, and where they come from
+  local volume=/System/Volumes/Data total="" free="" available="" source=macos
+  [ -d "$volume" ] || volume=/
+  read -r total free available <<<"$(within 10 /usr/bin/osascript -l JavaScript -e '
+    ObjC.import("Foundation");
+    function run(args) {
+      var url = $.NSURL.fileURLWithPath(args[0]);
+      return ["Total", "Available", "AvailableForImportantUsage"].map(function (name) {
+        var value = Ref();
+        url.getResourceValueForKeyError(value, "NSURLVolume" + name.replace(/^(Total|Available)/, "$1Capacity") + "Key", null);
+        return ObjC.unwrap(value[0]);
+      }).join(" ");
+    }' "$volume" 2>/dev/null)"
+  case "$total$free$available" in "" | *[!0-9]*) available="" ;; esac
+  # macOS answers 0 when it does not know; less than what is free cannot be right either.
+  if [ -z "$available" ] || [ "$available" -lt "$free" ] || [ "$total" -lt "$available" ]; then
+    source=df
+    read -r total free <<<"$(df -k "$volume" 2>/dev/null | awk 'NR == 2 { printf "%.0f %.0f", $2 * 1024, $4 * 1024 }')"
+    available=${free:-0}
+  fi
+  echo "${total:-0} $((${total:-0} - available)) $available ${free:-0} $((available - ${free:-0})) $source"
+}
+
+storage_full_access() { ls "$HOME/Library/Safari" >/dev/null 2>&1; } # asks no question, macOS just says no
+
+storage_table() { # part|segment|folders, with the guarded ones only if we may read them
+  echo "$STORAGE_PARTS"
+  ! storage_full_access || echo "$STORAGE_GUARDED"
+}
+
+storage_expand() { # part|segment|folders on stdin -> part|folder
+  local part segment folders folder
+  while IFS='|' read -r part segment folders; do
+    case "$part" in
+      code) roots | while IFS= read -r folder; do echo "code|$folder"; done ;;
+      agents) echo "$AGENTS" | cut -d'|' -f4 | tr ';' '\n' | while IFS= read -r folder; do echo "agents|$HOME/$folder"; done ;;
+      agent-work) echo "agent-work|$AGENT_TMP" ;;
+      *) echo "$folders" | tr ';' '\n' | while IFS= read -r folder; do
+          case "$folder" in "~") folder=$HOME ;; "~/"*) folder="$HOME/${folder#??}" ;; esac
+          echo "$part|$folder"
+        done ;;
+    esac
+  done
+}
+
+storage_spread() { # PART FOLDER DEPTH [inner]: "part NUL path NUL", without what other parts hold
+  local child nl=$'\n'
+  if [ "${4:-}" = inner ]; then case "$STORAGE_TAKEN" in *"$nl$2$nl"*) return 0 ;; esac; fi
+  # A mounted disk or server is not on this disk (OrbStack puts one into the home folder).
+  case "$STORAGE_MOUNTS" in *"$nl$2$nl"*) return 0 ;; esac
+  case "$2" in *.photoslibrary) [ -n "$STORAGE_OPEN" ] || return 0 ;; esac
+  [ -e "$2" ] && [ ! -L "$2" ] || return 0
+  case "$STORAGE_TAKEN" in *"$nl$2/"*) ;; *)
+    if [ "$3" = 0 ] || [ ! -d "$2" ]; then printf '%s\0%s\0' "$1" "$2"; return 0; fi ;;
+  esac
+  for child in "$2"/* "$2"/.[!.]* "$2"/..?*; do
+    storage_spread "$1" "$child" "$(($3 > 0 ? $3 - 1 : 0))" inner
+  done
+}
+
+# Runs for one path: DIR END PART PATH. Leaves "KB hidden" in DIR/done-PART unless the time is up.
+STORAGE_ONE='
+  left=$(($2 - $(/bin/date +%s))); [ "$left" -gt 0 ] || exit 255 # xargs stops here
+  limit() { if [ -x /usr/bin/perl ]; then /usr/bin/perl -e "alarm shift; exec @ARGV" "$@"; else shift; "$@"; fi; }
+  kb=$(limit "$left" /usr/bin/du -skx "$4" 2>"$1/error-$$" | { read -r kb rest; echo "$kb"; })
+  hidden=0; ! /usr/bin/grep -qE "not permitted|ermission denied" "$1/error-$$" || hidden=1
+  /bin/rm -f "$1/error-$$"
+  case "$kb" in "" | *[!0-9]*) [ "$hidden" = 1 ] || [ ! -e "$4" ] || exit 0; kb=0 ;; esac
+  echo "$kb $hidden" >>"$1/done-$3"'
+
+storage_measure() { # storage_measure SECONDS DIR: writes DIR/parts, "part<tab>KB<tab>hidden<tab>time"
+  local now part folder dir="$2" nl=$'\n' STORAGE_TAKEN STORAGE_MOUNTS STORAGE_OPEN="" fresh
+  now=$(date +%s); mkdir -p "$dir"
+  # Only whole numbers count, from a time that has been.
+  awk -F'\t' -v now="$now" '$1 ~ /^[a-z-]+$/ && $2 ~ /^[0-9]+$/ && $3 ~ /^[01]$/ && $4 ~ /^[0-9]+$/ && $4 <= now' \
+    "$STORAGE_CACHE" >"$dir/cached" 2>/dev/null
+  fresh=$(awk -F'\t' -v from="$((now - STORAGE_FRESH))" '$4 >= from { print $1 }' "$dir/cached" | tr '\n' ' ')
+  ! storage_full_access || STORAGE_OPEN=1
+  STORAGE_MOUNTS="$nl$(/sbin/mount | sed 's/^.* on \(.*\) ([^(]*)$/\1/')$nl"
+  # Excluded folders are not looked at here either.
+  STORAGE_TAKEN="$nl$({ echo "$STORAGE_PARTS"; echo "$STORAGE_GUARDED"; } | storage_expand | cut -d'|' -f2-; cat "$TMP/excluded")$nl"
+  # The first part that names a folder has it.
+  storage_table | storage_expand | awk '{ path = substr($0, index($0, "|") + 1) } !seen[path]++' >"$dir/folders"
+  while IFS='|' read -r part folder; do
+    has_word "$fresh" "$part" && continue
+    # Large parts go folder by folder, so that several run side by side; media so that a Photos library is left out.
+    case "$part" in apps | documents | media | agents | code | agent-work) storage_spread "$part" "$folder" 1 ;; *) storage_spread "$part" "$folder" 0 ;; esac
+  done <"$dir/folders" >"$dir/work"
+  LC_ALL=C LC_MESSAGES=C xargs -0 -n2 -P12 /bin/bash -c "$STORAGE_ONE" storage "$dir" "$((now + $1))" <"$dir/work" 2>/dev/null
+  # A part counts when all its folders were measured; else the cached size stays.
+  { tr '\n\0' ' \n' <"$dir/work" | awk 'NR % 2' >"$dir/asked"
+    cut -d'|' -f1 "$dir/folders" | sort -u | while IFS= read -r part; do
+      has_word "$fresh" "$part" || cat "$dir/done-$part" 2>/dev/null \
+        | awk -v part="$part" -v all="$(grep -cx "$part" "$dir/asked")" -v now="$now" '{ kb += $1; hidden += $2 }
+          END { if (NR == all) printf "%s\t%.0f\t%d\t%d\n", part, kb, (hidden > 0), now }'
+    done
+    cat "$dir/cached"; } | awk -F'\t' '!seen[$1]++' >"$dir/parts"
+  mkdir -p "$(dirname "$STORAGE_CACHE")" 2>/dev/null
+  cp "$dir/parts" "$STORAGE_CACHE.new" 2>/dev/null && mv -f "$STORAGE_CACHE.new" "$STORAGE_CACHE" 2>/dev/null
+  # Parts without any size: they are in the rest, and the legend says so.
+  cut -d'|' -f1 "$dir/folders" | sort -u | while IFS= read -r part; do
+    grep -q "^$part	" "$dir/parts" || echo "$part"
+  done >"$dir/missing"
+}
+
+storage_macos() { # bytes of the volumes that only macOS writes to: system, start-up, swap, updates
+  local data
+  data=$(df -k /System/Volumes/Data 2>/dev/null | awk 'NR == 2 { print $1 }')
+  df -k / /System/Volumes/Preboot /System/Volumes/VM /System/Volumes/Update 2>/dev/null \
+    | awk -v data="$data" 'NR > 1 && $1 != data && !seen[$1]++ { s += $3 } END { printf "%.0f\n", (data == "" ? 0 : s * 1024) }'
+}
+
+storage_rows() { # storage_rows DIR "SPACE": segment|bytes|at least|oldest time; together they are the whole disk
+  local total used available free purgeable source
+  read -r total used available free purgeable source <<<"$2"
+  # What is hidden or was not measured in time makes its segment "at least".
+  { storage_table | cut -d'|' -f1,2; echo =
+    { storage_full_access || echo "$STORAGE_GUARDED" | cut -d'|' -f2; storage_table | awk -F'|' 'NR == FNR { missing[$1]; next } $1 in missing { print $2 }' "$1/missing" -; } | sed 's/^/+/'
+    cat "$1/parts"; } | awk -v used="$used" -v free="$free" \
+    -v purgeable="$purgeable" -v macos="$(storage_macos)" -v order="$(echo "$STORAGE_SEGMENTS" | cut -d'|' -f1 | tr '\n' ' ')" '
+    $0 == "=" { parts = 1; next }
+    !parts { split($0, a, "|"); of[a[1]] = a[2]; next }
+    /^[+]/ { least[substr($0, 2)] = 1; next }
+    { split($0, a, "\t"); s = of[a[1]]; if (s == "") next
+      bytes[s] += a[2] * 1024; sum += a[2] * 1024; if (a[3]) least[s] = 1
+      if (!(s in oldest) || a[4] < oldest[s]) oldest[s] = a[4] }
+    END {
+      bytes["macos"] = macos; bytes["free"] = free
+      rest = used - sum - macos
+      # More on the disk than "used" allows: then macOS calls some of the measured files purgeable, or counts
+      # purgeable ones twice. The measured sizes stay, the purgeable part gives way.
+      if (rest < 0) { purgeable += rest; rest = 0; least["purgeable"] = 1 }
+      if (purgeable < 0) purgeable = 0
+      bytes["rest"] = rest; bytes["purgeable"] = purgeable
+      n = split(order, name, " ")
+      for (i = 1; i <= n; i++) if (bytes[name[i]] > 0) printf "%s|%.0f|%d|%s\n", name[i], bytes[name[i]], least[name[i]], oldest[name[i]]
+    }'
+}
+
+storage_style() { # sets STORAGE_LOOK: colour, or letters where colours or blocks would not show
+  STORAGE_LOOK=letters
+  [ -t 1 ] || return 0
+  [ -z "${NO_COLOR:-}" ] && [ "${TERM:-dumb}" != dumb ] || return 0
+  case "${COLORTERM:-}" in truecolor | 24bit) STORAGE_LOOK=colour ;; *)
+    [ "$(/usr/bin/tput colors 2>/dev/null || echo 0)" -lt 256 ] || STORAGE_LOOK=colour ;;
+  esac
+}
+storage_utf8() { case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in *[Uu][Tt][Ff]8* | *[Uu][Tt][Ff]-8*) ;; *) return 1 ;; esac; }
+
+storage_fill() { # storage_fill SEGMENT WIDTH: that many cells of the bar
+  local segment letter colour name cells
+  while IFS='|' read -r segment letter colour name; do [ "$segment" != "$1" ] || break; done <<<"$STORAGE_SEGMENTS"
+  cells=$(printf "%${2}s" "")
+  [ "$STORAGE_LOOK" = colour ] || { printf '%s' "${cells// /$letter}"; return; }
+  case "$1" in
+    # Spaces on a coloured ground need no block characters, so they work without UTF-8 too.
+    purgeable) if storage_utf8; then letter="▒"; fi ;;
+    free) if storage_utf8; then letter="░"; fi ;;
+    *) printf '\033[48;5;%sm%s\033[0m' "$colour" "$cells"; return ;;
+  esac
+  printf '\033[38;5;%sm%s\033[0m' "$colour" "${cells// /$letter}"
+}
+
+storage_columns() { # how wide the terminal is
+  local width
+  width=$({ /bin/stty size </dev/tty; } 2>/dev/null | awk '{ print $2 }')
+  case "${width:-0}" in 0 | *[!0-9]*) width=${COLUMNS:-80} ;; esac
+  case "$width" in "" | *[!0-9]*) width=80 ;; esac
+  echo "$width"
+}
+
+storage_width() { # of the bar: 40 to 72 cells
+  local width=$(($1 - 4))
+  [ "$width" -le 72 ] || width=72
+  [ "$width" -ge 40 ] || width=40
+  echo "$width"
+}
+storage_name() { echo "$STORAGE_SEGMENTS" | awk -F'|' -v s="$1" '$1 == s { print $4 }'; }
+
+storage_bar() { # storage_bar WIDTH, rows on stdin: every segment to scale, but at least one cell
+  local segment cells
+  LC_ALL=C awk -F'|' -v width="$1" '
+    { name[NR] = $1; size[NR] = $2; all += $2 }
+    END {
+      if (all <= 0) exit
+      for (i = 1; i <= NR; i++) { cell[i] = int(size[i] / all * width); left[i] = size[i] / all * width - cell[i]
+        if (cell[i] == 0) { cell[i] = 1; left[i] = -1 }; used += cell[i] }
+      while (used < width) { best = 1; for (i = 2; i <= NR; i++) if (left[i] > left[best]) best = i; cell[best]++; left[best] -= 1; used++ }
+      while (used > width) { best = 1; for (i = 2; i <= NR; i++) if (cell[i] > cell[best]) best = i; cell[best]--; used-- }
+      for (i = 1; i <= NR; i++) print name[i] "|" cell[i]
+    }' | while IFS='|' read -r segment cells; do storage_fill "$segment" "$cells"; done
+  echo
+}
+
+storage_ago() { # seconds -> "3 hours ago"
+  if [ "$1" -lt 7200 ]; then echo "$(($1 / 60)) minutes ago"; elif [ "$1" -lt 172800 ]; then echo "$(($1 / 3600)) hours ago"
+  else echo "$(($1 / 86400)) days ago"; fi
+}
+
+storage_legend() { # storage_legend COLUMNS, rows on stdin
+  local segment bytes least oldest name text now room=$(($1 - 38))
+  [ "$room" -ge 8 ] || room=0
+  now=$(date +%s)
+  while IFS='|' read -r segment bytes least oldest; do
+    name=$(storage_name "$segment")
+    case "$segment" in
+      docs) text="and Downloads, Desktop; without code" ;;
+      dev) text="code, packages, build tools" ;;
+      ai) text="chats, work files, models" ;;
+      ios) text="simulators$(storage_full_access && echo " and backups" || echo "; backups are hidden")" ;;
+      media) text="Movies, Music, Pictures" ;;
+      library) text="other app data and caches" ;;
+      macos) text="the system and its swap files" ;;
+      rest) text="not measured: what remains of \"used\"" ;;
+      purgeable) text="macOS clears this when it needs space"; [ "$least" = 0 ] || text="$text; at most" ;;
+      free) text="" ;;
+      *) text="" ;;
+    esac
+    [ "$least" = 0 ] || [ "$segment" = purgeable ] || text="at least; $text"
+    [ -z "$oldest" ] || [ "$((now - oldest))" -lt 600 ] || text="$(storage_ago "$((now - oldest))")${text:+; $text}"
+    printf '  %s %-18s %9s   %s%s%s\n' "$(storage_fill "$segment" 2)" "$name" "$(gigabytes "$bytes")" "${DIM:-}" "${text:0:room}" "${OFF:-}"
+  done
+}
+
+storage_show() { # storage_show DIR: after storage_measure SECONDS DIR
+  local space total used available free purgeable source missing columns width
+  storage_style
+  space=$(storage_space)
+  read -r total used available free purgeable source <<<"$space"
+  storage_rows "$1" "$space" >"$1/rows"
+  printf '\n%sStorage%s  %s of %s used, %s available\n\n  ' "${BOLD:-}" "${OFF:-}" \
+    "$(gigabytes "$used" 2)" "$(gigabytes "$total" 2)" "$(gigabytes "$available" 2)"
+  columns=$(storage_columns); width=$(storage_width "$columns")
+  storage_bar "$width" <"$1/rows"
+  echo
+  storage_legend "$columns" <"$1/rows"
+  echo
+  if [ "$source" = df ]; then echo "  macOS did not say what it could clear by itself, so System Settings may show more as available."
+  else echo "  System Settings counts purgeable space as available. Free right now: $(gigabytes "$free")."; fi
+  storage_full_access || printf '  %s\n' "Hidden from the terminal, so in \"the rest\" or \"purgeable\": app containers (Docker too)," \
+    "  iPhone backups, the Photos library, Mail, Messages, cloud files and the Trash."
+  missing=$(tr '\n' ' ' <"$1/missing" | sed 's/ $//; s/ /, /g')
+  [ -z "$missing" ] || echo "  Not measured in time, so in \"the rest\" too: $missing."
+}
+
+storage_short() { # the same in a few lines, for the scan
+  local space total used available free purgeable source width segment bytes name entry shown=0
+  storage_style
+  space=$(storage_space)
+  read -r total used available free purgeable source <<<"$space"
+  storage_rows "$1" "$space" >"$1/rows"
+  printf '\n%sStorage%s   %s of %s used, %s available\n\n  ' "$BOLD" "$OFF" "$(gigabytes "$used" 2)" "$(gigabytes "$total" 2)" "$(gigabytes "$available" 2)"
+  width=$(storage_width "$(storage_columns)")
+  storage_bar "$width" <"$1/rows"
+  printf '\n  '
+  while IFS='|' read -r segment bytes _; do
+    name=$(storage_name "$segment")
+    entry="$name $(gigabytes "$bytes")"
+    # Four cells for the square and the space around it.
+    if [ $((shown + ${#entry} + 5)) -gt "$width" ]; then printf '\n  '; shown=0; fi
+    printf '%s %s  ' "$(storage_fill "$segment" 2)" "$entry"
+    shown=$((shown + ${#entry} + 5))
+  done <"$1/rows"
+  echo
+}
+
+storage() {
+  prepare "Measuring the whole disk. Up to a minute..."
+  storage_measure 300 "$TMP/storage"
+  say ""
+  storage_show "$TMP/storage"
+}
+
+scan() {
+  local safe named n=0 seconds=8 text="Scanning..."
+  safe=$(offered $(names +)); named=$(offered $(names '*'))
+  [ -s "$STORAGE_CACHE" ] || { seconds=60; text="Scanning, this time the whole disk too. Up to a minute..."; }
+  prepare "$text"
+  begin scan
+  look $safe $named
+  storage_measure "$seconds" "$TMP/storage" &
+  while IFS='|' read -r path name text; do
+    n=$((n + 1)); measure_kept "$path" "$name" "$text" >"$TMP/keep-$n" &
+  done <<END
+$HOME/.claude/projects|claude-chats|Claude Code history
+$HOME/.codex/sessions|codex-chats|Codex history
+$APPS/Claude/vm_bundles|claude-machine|virtual machine of the Claude app
+$APPS/com.apple.wallpaper/aerials|wallpapers|moving wallpapers that macOS downloaded
+$HOME/.cache/huggingface|huggingface|AI models and data
+$HOME/.ollama/models|ollama|AI models
+$HOME/.lmstudio/models|lm-studio|AI models
+$HOME/Downloads|downloads|~/Downloads
+$HOME/Pictures/Screenshots|screenshots|~/Pictures/Screenshots
+END
+  list_large >"$TMP/large" &
+  wait
+  say ""
+  [ -z "$BROOM" ] || printf '\n%s%sjanitor%s\n' "$BROOM" "$BOLD" "$OFF"
+  groups $safe $named
+  if [ -s "$TMP/large" ]; then
+    head -6 "$TMP/large" >"$TMP/largest"
+    title "Largest files" "$(human "$(total "$TMP/largest")")"
+    large_table 60 <"$TMP/largest"
+  fi
+  title "Kept" ""
+  cat "$TMP"/keep-* | plain_table
+  title "Excluded" ""
+  show_excluded <"$TMP/mine"
+  hidden | sort -u >"$TMP/hidden"
+  if [ -s "$TMP/hidden" ]; then
+    title "Hidden from me" "" "$OFF${YELLOW}allow it in System Settings, Privacy & Security, Files and Folders"
+    sed "s/^/  $RING /" "$TMP/hidden"
+  fi
+  printf '\n%s safe   %s unclear: name it, or quit its app   %s stays, only shown   < at most\n' "$DOT" "$RING" "$KEEP"
+  storage_short "$TMP/storage"
+  sources $safe $named
+  audit_found $safe $named
+  audit end - 0 "$(human "$(sum_of "" $safe)") safe, $(human "$(sum_of "" $named)") by name"
+}
+
+sources() { # the summary: what each group holds, in three columns that add up to the size in its title
+  local kind area mine safe named tool n=0 all_safe=0 all_named=0 all_tool=0
+  printf '\n%sCan be cleaned%s             %s safe    %s unclear      < at most\n' "$BOLD" "$OFF" "$DOT" "$RING"
+  for kind in $KINDS; do
+    n=$((n + 1)); mine=""; safe=""; named=""
+    for area in $(names + "$kind"); do ! has_word "$*" "$area" || safe="$safe $area"; done
+    for area in $(names '*' "$kind"); do ! has_word "$*" "$area" || named="$named $area"; done
+    mine="$safe $named"
+    # Only a tool knows how much of its share goes, whether it is safe or not.
+    tool=$(sum_of upto $mine)
+    safe=$(sum_of "" $safe)
+    named=$(($(sum_of "" $named) + $(sum_of blocked $mine)))
+    [ $((safe + named + tool)) != 0 ] || continue
+    all_safe=$((all_safe + safe)); all_named=$((all_named + named)); all_tool=$((all_tool + tool))
+    source_line "$n. $(group_title "$kind")" "$safe" "$named" "$tool"
+  done
+  source_line Total "$all_safe" "$all_named" "$all_tool"
+}
+source_line() { # NAME SAFE UNCLEAR AT_MOST, in MB
+  local tool
+  tool=$(size_or_dash "$4"); [ "$4" = 0 ] || tool="< $tool"
+  printf '  %-20s %10s %12s %14s\n' "$1" "$(size_or_dash "$2")" "$(size_or_dash "$3")" "$tool"
+}
+
+only() { # only COMMAND NUMBER ARGUMENT...: that many arguments at most
+  local command="$1" most="$2"
+  shift 2
+  [ $# -le "$most" ] || stop "$command takes $([ "$most" = 0 ] && echo "nothing" || echo "one name") after it. See: janitor help $command" 2
+}
+
+meant() { # the command that someone probably meant
+  case "$1" in
+    sch*) echo "Did you mean: janitor schedule" ;;
+    st* | si* | disk | bar) echo "Did you mean: janitor storage" ;;
+    s | sc* | sh* | look | check | find) echo "Did you mean: janitor scan" ;;
+    cl* | del* | rm | purge) echo "Did you mean: janitor clean" ;;
+    li* | ls) echo "Did you mean: janitor list" ;;
+    ag*) echo "Did you mean: janitor agents" ;;
+    ex*) echo "Did you mean: janitor exclude" ;;
+    in*) echo "Did you mean: janitor include" ;;
+    ver* | -v | -V) echo "Did you mean: janitor --version" ;;
+    *) echo "Try: janitor help" ;;
+  esac
+}
+
+new_name() { # names from version 0.2
+  case "$1" in deps) echo worktree-packages ;; idle-deps) echo idle-packages ;; workspaces) echo gone-projects ;;
+    extensions) echo gone-editors ;; ide-old) echo old-ide-settings ;; pycache) echo python ;; *) echo "$1" ;; esac
+}
+
+list() {
+  local area why
+  only "list" 1 "$@"
+  area=$(new_name "${1:-none}")
+  case "$area" in *[!0-9]*) ;; *)
+    [ -n "$(group_at "$area")" ] || stop "there is no group $area. See: janitor help areas" 2
+    list_group "$(group_at "$area")"; return ;;
+  esac
+  [ "$area" != large ] || { prepare "Scanning..."; list_large >"$TMP/large"; say ""; large_table <"$TMP/large"; return; }
+  if has_word "$TOOL_AREAS" "$area"; then
+    echo "$area is looked after by its own tool. janitor would run: $(command_of "$area")"; return
+  fi
+  if ! has_word "$(names "")" "$area"; then
+    ! has_word "$KINDS" "$area" || { list_group "$area"; return; }
+    echo "janitor list: name an area, a group, or large. All of them: janitor help areas" >&2
+    exit 2
+  fi
+  prepare "Scanning..."
+  ! has_word "$PROJECT_AREAS" "$area" || look_projects "$area"
+  paths "$area" | each_size | sort -rn >"$TMP/each-$area"
+  say ""
+  show_paths <"$TMP/each-$area"
+  why=$(obstacle "$area")
+  [ -s "$TMP/each-$area" ] || echo "$area: nothing to clear${why:+. $why}" >&2
+  [ "$area" != worktrees ] || show_kept
+}
+
+list_group() { # the areas of a group that hold something, each with all its folders
+  local area areas why
+  areas=$(offered $(names "" "$1"))
+  [ -n "$areas" ] || stop "you excluded all of $1. To change that: janitor include $1" 2
+  prepare "Scanning..."
+  look $areas
+  wait
+  say ""
+  for area in $(filled $areas); do show_area "$area" 100000; done
+  [ -n "$(filled $areas)" ] || echo "$1: nothing to clear" >&2
+  for area in $areas; do
+    why=$(obstacle "$area")
+    case "$why" in hidden:*) echo "$area: $why" >&2 ;; esac
+  done
+  ! has_word "$areas" worktrees || show_kept
+}
+
+show_kept() { # the checkouts that stay, and why
+  local path why
+  [ -s "$TMP/kept-worktrees" ] || return 0
+  printf '\nThese stay:\n'
+  sort -t$'\t' -k2 "$TMP/kept-worktrees" | while IFS=$'\t' read -r path why; do printf '  %-46s %s\n' "$why" "$(tilde "$path")"; done
+}
+
+show_paths() { # "KB<tab>path" on stdin
+  local kb path
+  while IFS=$'\t' read -r kb path; do printf '  %9s   %s\n' "$(human $(((kb * 1024 + 999999) / 1000000)))" "$(tilde "$path")"; done
+}
+
+# ---- deleting
+
+skip() { echo "  skipped, $1: $(tilde "$2")"; audit skipped "$NOW" 0 "$1: $2"; }
+mb_of() { # what measuring said about this path
+  p="$1" awk -F'\t' 'BEGIN {k = 0} $2 == ENVIRON["p"] {k = $1} END {print int((k * 1024 + 999999) / 1000000)}' "$TMP/each-$NOW" 2>/dev/null || echo 0
+}
+
+spared() { # excluded after all, seen through symlinks?
+  # Of a link only the link goes, so where it leads does not matter.
+  is_excluded "$1" || { [ ! -L "$1" ] && is_excluded "$(real "$1")"; } || return 1
+  skip excluded "$1"
+}
+
+remove() { # the last checks before something goes
+  local path="$1" up
+  [ -e "$path" ] || [ -L "$path" ] || return
+  fits "$NOW" "$path" || { skip "not a place that $NOW may clear" "$path"; return; }
+  spared "$path" && return
+  # A link in the Trash goes as a link. Elsewhere links stay, and so does what lies behind them.
+  if [ "$NOW" != trash ]; then
+    [ ! -L "$path" ] || { skip "it is a link" "$path"; return; }
+    up=$(real "$(dirname "$path")")
+    case "$up/" in "$HOME"/* | "$(real "$AGENT_TMP")"/*) ;; *) skip "it really lies outside your home folder" "$path"; return ;; esac
+  fi
+  ! in_use "$path" || { skip "in use now" "$path"; return; }
+  if has_word "$PROJECT_AREAS" "$NOW" && ! still_fits "$NOW" "$path"; then skip "$WHY" "$path"; return; fi
+  if [ "$(about "$NOW" 5)" = days ] && changed_lately "$path" "$DAYS"; then skip "changed since the scan" "$path"; return; fi
+  # -x: never into another disk that is mounted inside.
+  if rm -rfx -- "$path" 2>/dev/null; then audit removed "$NOW" "$(mb_of "$path")" "$path"
+  else skip "could not remove all of it" "$path"; fi
+}
+
+to_trash() { # for what cannot rebuild itself; the time keeps the names apart
+  local to
+  to="$HOME/.Trash/$(date +%H%M%S)-$(basename "$1")"
+  [ -f "$1" ] && [ ! -L "$1" ] && fits installer-files "$1" || return
+  spared "$1" && return
+  if mkdir -p "$HOME/.Trash" && mv -n "$1" "$to" && [ ! -e "$1" ]; then audit trashed "$NOW" "$(mb_of "$1")" "$1"
+  else skip "could not move it" "$1"; fi
+}
+
+approved() { # the paths of an area that were shown and that would be found again now
+  local path file="$TMP/list-$1"
+  # Project folders are asked one by one in still_fits and verdict.
+  if has_word "$PROJECT_AREAS" "$1"; then cat "$file"; return; fi
+  mv "$file" "$file-shown" || return
+  paths "$1" >/dev/null
+  while IFS= read -r path; do
+    if grep -qxF -- "$path" "$file"; then echo "$path"; else skip "changed since the scan" "$path" >&2; fi
+  done <"$file-shown"
+}
+
+run_tool() { # run_tool AREA: the tool clears it; shows the last line of what it says
+  local command status
+  command=$(command_of "$1")
+  have "${command%% *}" || { skip "${command%% *} is not installed" "$1" >&2; return; }
+  $command 2>/dev/null | tail -1; status=${PIPESTATUS[0]}
+  if [ "$status" = 0 ]; then audit ran "$1" 0 "$command"; else skip "'$command' failed" "$1" >&2; fi
+}
+
+clear_areas() { # clears these areas; sets FREED, in MB
+  local area before
+  before=$(free_mb)
+  for area in "$@"; do clean_area "$area"; done
+  # What was measured for the storage bar is no longer true.
+  rm -f "$STORAGE_CACHE"
+  FREED=$(($(free_mb) - before))
+  [ "$FREED" -gt 0 ] || FREED=0
+  audit end - "$FREED" "$(human "$FREED") freed"
+}
+
+clean_area() {
+  local area="$1" path main why WHY=""
+  NOW="$area"
+  printf '%s%s%s\n' "$BOLD" "$area" "$OFF"
+  why=$(obstacle "$area") || why="could not be checked"
+  [ -z "$why" ] || { skip "$why" "$area"; return; }
+  case "$area" in
+    npm) run_tool npm >/dev/null; remove "$LIB/Caches/node-gyp" ;;
+    uv | pip | go | homebrew | docker-*) run_tool "$area" ;;
+    worktrees)
+      approved worktrees | while IFS= read -r path; do
+        spared "$path" && continue
+        fits worktrees "$path" || continue
+        why=$(verdict "$path" last)
+        [ "$why" = "may go" ] || { skip "${why:-could not be checked}" "$path"; continue; }
+        # Without --force: git itself refuses when something is not saved. The branch stays.
+        main=$(dirname "$(git -C "$path" rev-parse --path-format=absolute --git-common-dir)")
+        # The repository itself can have other settings than its checkout.
+        why=$(odd_setting "$main") && [ -z "$why" ] || { skip "its repository has a git setting that could start a program" "$path"; continue; }
+        if "$GIT" --no-pager -C "$main" worktree remove "$path" </dev/null; then audit removed worktrees "$(mb_of "$path")" "$path"
+        else skip "git refused" "$path"; fi
+      done ;;
+    installer-files)
+      approved installer-files | while IFS= read -r path; do to_trash "$path"; done
+      [ ! -s "$TMP/list-installer-files" ] || echo "  moved to the Trash. To free the space: janitor clean trash" ;;
+    *) approved "$area" | while IFS= read -r path; do remove "$path"; done ;;
+  esac
+}
+
+show_area() { # show_area AREA HOW_MANY: name, size and the largest things in it
+  local area="$1" mb count remark
+  IFS='|' read -r mb _ count remark _ <"$TMP/row-$area"
+  printf '\n%s%-22s %9s%s   %s%s\n' "$BOLD" "$area" "$(size_or_dash "$mb")" "$OFF" "$(about "$area" 4)" "${remark:+   $YELLOW$remark$OFF}"
+  if [ -n "$count" ]; then
+    head -"$2" "$TMP/each-$area" | show_paths
+    [ "$count" -le "$2" ] || echo "  $DIM           and $((count - $2)) more: janitor list $area$OFF"
+  else echo "  $DIM           runs: $(command_of "$area")$OFF"; fi
+}
+
+which() { # which part of an area goes, in words; not the command of that name
+  local count="$2" things
+  things="$count items"; [ "$count" != 1 ] || things="1 item"
+  [ -n "$count" ] || things="everything"
+  case "$(about "$1" 5)" in
+    days) echo "$things unchanged since $(date -v-"${DAYS}"d '+%e %b %Y' | sed 's/^ //')" ;;
+    idle) echo "$things unchanged since $(date -v-"${IDLE_DAYS}"d '+%e %b %Y' | sed 's/^ //')" ;;
+    made) echo "those made before $(date -v-"${DAYS}"d '+%e %b %Y' | sed 's/^ //')" ;;
+    tool) echo "only what the tool itself no longer needs" ;;
+    *) echo "$things, whatever the age" ;;
+  esac
+}
+
+going() { # the summary before anything goes: what, how much, how old, and how it comes back
+  local area mb count remark state back
+  title "This will go" "$(human "$(sum_of "" "$@")")" "nothing else is touched"
+  for area in "$@"; do
+    IFS='|' read -r mb _ count remark state <"$TMP/row-$area"
+    [ "$mb" != 0 ] || [ "${count:-0}" != 0 ] || continue
+    [ "$mb" != 0 ] || mb=1
+    back=$(about "$area" 6)
+    case "$back" in GONE*) back="$RED$back$OFF" ;; esac
+    if [ "$state" = blocked ]; then line " " "$area" "$mb" "${DIM}stays: $remark$OFF"
+    else line "$([ "$(about "$area" 3)" = + ] && echo "$DOT" || echo "$RING")" "$area" "$mb" "$(which "$area" "$count"); $back" "" "$state"; fi
+  done
+}
+
+ask() { # one question an area; sets APPROVED
+  local area mb count remark state answer all=no
+  APPROVED=""
+  for area in "$@"; do
+    IFS='|' read -r mb _ count remark state <"$TMP/row-$area"
+    [ "$mb" != 0 ] || [ "${count:-0}" != 0 ] || continue
+    if [ "$state" = blocked ]; then printf '\n%s stays: %s\n' "$area" "$remark"; continue; fi
+    if [ "$all" = yes ] && [ "$(about "$area" 3)" = + ]; then APPROVED="$APPROVED $area"; continue; fi
+    show_area "$area" 5
+    while :; do
+      printf 'Clear %s? [y]es, [n]o, [a]ll safe ones from here, [q]uit: ' "$area"
+      read -r answer || { echo; answer=q; }
+      case "$answer" in
+        y | Y | yes) APPROVED="$APPROVED $area"; break ;;
+        a | A | all)
+          # "All" never covers what cannot be rebuilt.
+          if [ "$(about "$area" 3)" = + ]; then all=yes; APPROVED="$APPROVED $area"; break; fi
+          echo "This one needs its own yes or no." ;;
+        '' | n | N | no) break ;;
+        q | Q | quit) APPROVED=""; return ;;
+      esac
+    done
+  done
+  [ -n "$APPROVED" ] || return
+  going $APPROVED
+  printf '\nDelete this now? [y/N]: '
+  read -r answer || { echo; answer=n; }
+  case "$answer" in y | Y | yes) ;; *) APPROVED="" ;; esac
+}
+
+group_at() { # the group with this number, nothing if there is none
+  # Any number with a 0 in front or with three digits is no group.
+  case "$1" in '' | *[!0-9]* | ???* | 0*) ;; *) echo $KINDS | cut -d' ' -f"$1" ;; esac
+}
+
+chosen() { # areas, groups and numbers from the command line -> areas
+  local arg area yes="$1"; shift
+  [ $# -gt 0 ] || { offered $(names +); return; }
+  for arg in "$@"; do
+    case "$arg" in
+      -*) echo "janitor clean: unknown option: $(plain "$arg"). There are --dry-run and --yes" >&2; return 2 ;;
+    esac
+    case "$arg" in *[!0-9]*) ;; *)
+      area=$(group_at "$arg")
+      [ -n "$area" ] || { echo "janitor: there is no group $arg. See: janitor help areas" >&2; return 2; }
+      # Always the group, also where an area has the same name.
+      offered $(names + "$area"); [ "$yes" = yes ] || offered $(names '*' "$area")
+      continue ;;
+    esac
+    area=$(new_name "$arg")
+    if has_word "$(names "")" "$area"; then
+      [ -n "$(offered "$area")" ] || { echo "janitor: you excluded $area. To change that: janitor include $area" >&2; return 2; }
+      printf '%s ' "$area"
+    elif has_word "$KINDS" "$arg"; then
+      offered $(names + "$arg"); [ "$yes" = yes ] || offered $(names '*' "$arg")
+    else echo "janitor: unknown area: $arg. See: janitor help areas" >&2; return 2; fi
+  done
+}
+
+filled() { # those of the areas that hold something
+  local area mb count
+  for area in "$@"; do
+    IFS='|' read -r mb _ count _ _ <"$TMP/row-$area"
+    [ "$mb" = 0 ] && [ "${count:-0}" = 0 ] || printf '%s ' "$area"
+  done
+}
+
+ready() { # those of the areas that hold something and can go now
+  local area state
+  for area in $(filled "$@"); do
+    IFS='|' read -r _ _ _ _ state <"$TMP/row-$area"
+    [ "$state" = blocked ] || printf '%s ' "$area"
+  done
+}
+
+clean() {
+  local yes=no dry=no args="" areas arg area remark state
+  for arg in "$@"; do
+    case "$arg" in
+      --yes) yes=yes ;;
+      --dry-run) dry=yes ;;
+      # As from "$group" in a script where group is not set: that must not mean everything.
+      *[![:space:]]*) args="$args $arg" ;;
+      *) stop "clean got an empty name, so I stop here" 2 ;;
+    esac
+  done
+  areas=$(chosen $yes $args) || exit 2
+  areas=$(echo "$areas" | tr ' ' '\n' | awk 'NF && !s[$0]++' | tr '\n' ' ')
+  prepare "Scanning..."
+  begin "clean$args$([ $dry = no ] || echo " --dry-run")$([ $yes = no ] || echo " --yes")"
+  look $areas
+  wait
+  say ""
+  groups $areas
+  audit_found $areas
+  for area in $(filled $areas); do
+    IFS='|' read -r _ _ _ remark state <"$TMP/row-$area"
+    [ "$state" != blocked ] || audit skipped "$area" 0 "$remark"
+  done
+  if [ $dry = yes ]; then
+    for area in $areas; do
+      case "$(cat "$TMP/row-$area")" in "0|$area||"* | "0|$area|0|"*) ;; *) show_area "$area" 100000 ;; esac
+    done
+    going $areas
+    audit end - 0 "dry run"
+    printf '\nNothing was deleted. This is what janitor clean%s would offer.\n' "$args"
+    return
+  fi
+  if [ $yes = yes ]; then APPROVED=$(ready $areas); going $(filled $areas); else ask $areas; fi
+  if [ -z "${APPROVED// /}" ]; then audit end - 0 "nothing deleted"; printf '\nNothing was deleted.\n'; return; fi
+  # Measuring and the questions took a while: look again who works where.
+  look_who_works
+  echo
+  clear_areas $APPROVED
+  printf '\n%s freed, %s free now. What went: janitor log 1\n' "$(human "$FREED")" "$(human "$(free_mb)")"
+}
+
+# ---- schedules
+
+# A sentence is read word by word, in any order. Each word has one meaning, and two that contradict each other,
+# or a word without a meaning, end it: a schedule that was misread would be worse than none.
+
+is_schedule() { # does the command line read like "run daily at 9 PM"?
+  local word words
+  read -r -d '' -a words <<<"$(printf '%s' "$*" | tr '[:upper:],' '[:lower:] ')"
+  case "${words[0]:-}" in
+    run | schedule) return 0 ;;
+    list | exclude | include | help | log | agents | storage | scheduled | completions | -*) return 1 ;;
+    scan | clean | clear | check) case "$1" in *\ *) return 0 ;; esac ;;
+  esac
+  for word in ${words[@]+"${words[@]}"}; do
+    case "$word" in
+      every | each | daily | nightly | weekly | monthly | hourly | weekdays | weekends | at | on) return 0 ;;
+    esac
+    [ -z "$(day_number "$word")" ] || return 0
+  done
+  return 1
+}
+
+bad_schedule() {
+  echo "janitor: $1" >&2
+  echo 'Try: janitor "run daily at 9 PM", "clean agents every friday at 18:00", "scan monthly on the 1st at noon"' >&2
+  exit 2
+}
+
+day_number() { # 0 is Sunday, as launchd counts; nothing for any other word
+  case "$1" in
+    sun | sunday | sundays) echo 0 ;;
+    mon | monday | mondays) echo 1 ;;
+    tue | tues | tuesday | tuesdays) echo 2 ;;
+    wed | wednesday | wednesdays) echo 3 ;;
+    thu | thur | thurs | thursday | thursdays) echo 4 ;;
+    fri | friday | fridays) echo 5 ;;
+    sat | saturday | saturdays) echo 6 ;;
+  esac
+}
+add_day() { has_word "$DOW" "$1" || DOW="$DOW $1"; }
+
+set_how() { # daily, weekly, monthly or hourly, but only one of them
+  [ -z "$HOW" ] || [ "$HOW" = "$1" ] || bad_schedule "'$HOW' and '$1' do not fit together. Make it one of them"
+  HOW="$1"
+}
+
+set_time() { # set_time HOUR MINUTE CLOCK: CLOCK is 24 if it is clear which half of the day is meant
+  [ -z "$HOUR" ] || bad_schedule "one time only, please"
+  HOUR="$1" MINUTE="$2" CLOCK="$3"
+}
+
+read_time() { # 9pm, 9:05pm, 21:00 or, after "at", 9
+  local word="$1" hour minute=0 clock=""
+  [[ "$word" =~ ^([0-9]{1,2})(:([0-5][0-9]))?(am|pm)?$ ]] || bad_schedule "I do not understand '$word'"
+  # "every 2 weeks" is not a time.
+  [ -n "${BASH_REMATCH[2]}${BASH_REMATCH[4]}" ] || [ "$2" = at ] || bad_schedule "I do not understand '$word' here"
+  hour=$((10#${BASH_REMATCH[1]})); minute=$((10#${BASH_REMATCH[3]:-0}))
+  if [ -n "${BASH_REMATCH[4]}" ]; then
+    [ "$hour" -ge 1 ] && [ "$hour" -le 12 ] || bad_schedule "there is no '$word'"
+    hour=$((hour % 12)); [ "${BASH_REMATCH[4]}" = am ] || hour=$((hour + 12))
+    clock=24
+  fi
+  [ "$hour" -le 23 ] || bad_schedule "there is no '$word'"
+  [ "$hour" -ge 1 ] && [ "$hour" -le 12 ] || clock=24
+  set_time "$hour" "$minute" "$clock"
+}
+
+fit_part_of_day() { # makes 20:00 of "evening" and 8, and refuses "morning" with 9 pm
+  local from to
+  if [ -z "$HOUR" ]; then
+    case "$PART" in morning) HOUR=9 ;; evening | night) HOUR=21 ;; *) bad_schedule "at what time in the $PART?" ;; esac
+    return
+  fi
+  if [ -z "$CLOCK" ]; then
+    case "$PART:$HOUR" in
+      afternoon:[1-6] | evening:[5-9] | evening:1[01] | night:[6-9] | night:1[01]) HOUR=$((HOUR + 12)) ;;
+      night:12 | morning:12) HOUR=0 ;;
+    esac
+  fi
+  case "$PART" in midnight) from=0 to=0 ;; morning) from=0 to=11 ;; afternoon) from=12 to=18 ;; evening) from=17 to=23 ;; *) from=18 to=5 ;; esac
+  if [ "$from" -le "$to" ]; then [ "$HOUR" -ge "$from" ] && [ "$HOUR" -le "$to" ]
+  else [ "$HOUR" -ge "$from" ] || [ "$HOUR" -le "$to" ]; fi || bad_schedule "that time is not in the $PART. Say it with am or pm"
+  # "sunday night at 2" is monday for the calendar.
+  case "$HOW:$PART" in weekly:*night | monthly:*night)
+    [ "$HOUR" -ge 6 ] || bad_schedule "is that the start or the end of the day? Say the day it falls on, and the time as in 0:30" ;;
+  esac
+}
+
+parse_schedule() { # words -> MODE HOW DOW MONTHDAY HOUR MINUTE WHAT, and NOTE for what was not said
+  local word words text before="" n often="" all="" range="" area
+  MODE="" HOW="" DOW="" MONTHDAY="" HOUR="" MINUTE=0 CLOCK="" PART="" WHAT="" NOTE=""
+  [ "${#1}" -le 300 ] || bad_schedule "that is too long for a schedule"
+  # "9 P.M." -> 9pm, 21.00 -> 21:00, mon-fri -> mon to fri, "once a day" -> every day
+  text=$(plain "$(printf '%s' "$1" | tr '[:upper:],\n\t' '[:lower:]   ')" | sed -E 's/$/ /
+    s/([0-9]) *([ap])\.?m(\.|$| )/\1\2m /g; s/ ([0-9]{1,2})\.([0-5][0-9])(am|pm| )/ \1:\2\3/g
+    s/ (once )?(a|per) (hour|day|week|month) / every \3 /g
+    s/ ([a-z]+)-((sun|mon|tue|wed|thu|fri|sat)[a-z]*) / \1 to \2 /g')
+  # read, not a loop over $text: a "*" must not turn into the names of files.
+  read -r -a words <<<"$text"
+  for word in ${words[@]+"${words[@]}"}; do
+    n=$(day_number "$word")
+    # The end of "monday to friday".
+    if [ -n "$range" ]; then
+      [ -n "$n" ] || bad_schedule "from $before to which day?"
+      while [ "$range" != "$n" ]; do range=$(((range + 1) % 7)); add_day "$range"; done
+      range=""; before=$word; continue
+    fi
+    if [ -n "$n" ]; then
+      set_how weekly; add_day "$n"
+      # "on monday" could be one single Monday.
+      case "$word" in *days) often=yes ;; esac
+      before=$word; continue
+    fi
+    case "$word" in
+      schedule | please | janitor | run | at | on | the | of | and | in | it | me | for | only | just | from) ;;
+      every | each) often=yes ;;
+      scan | check) [ "$MODE" != clean ] || bad_schedule "scan or clean? A clean scans first anyway"; MODE=scan ;;
+      clean | clear) [ "$MODE" != scan ] || bad_schedule "scan or clean? A clean scans first anyway"; MODE=clean ;;
+      to | through | thru | until | till)
+        range=$(day_number "$before"); [ -n "$range" ] || bad_schedule "I do not understand '$word' here"
+        often=yes; continue ;;
+      day | hour | week | month) case "$word" in day) set_how daily ;; *) set_how "${word}ly" ;; esac ;;
+      daily | everyday | hourly | weekly | monthly) often=yes; [ "$word" != everyday ] || word=daily; set_how "$word" ;;
+      weekday | weekdays | weekend | weekends)
+        set_how weekly; case "$word" in *s) often=yes ;; esac
+        case "$word" in weekday*) for n in 1 2 3 4 5; do add_day "$n"; done ;; *) add_day 6; add_day 0 ;; esac ;;
+      morning | mornings | afternoon | afternoons | evening | evenings | night | nights | nightly)
+        case "$word" in *s) often=yes ;; nightly) often=yes; set_how daily ;; esac
+        word=${word%s}; word=${word%ly}
+        [ "$PART" != midnight ] || PART=""
+        [ -z "$PART" ] || [ "$PART" = "$word" ] || bad_schedule "'$PART' or '$word'?"
+        PART=$word ;;
+      noon) set_time 12 0 24 ;;
+      midnight) set_time 0 0 24; PART=${PART:-midnight} ;;
+      [0-9]st | [0-9]nd | [0-9]rd | [0-9]th | [0-9][0-9]st | [0-9][0-9]nd | [0-9][0-9]rd | [0-9][0-9]th)
+        n=$((10#${word%??}))
+        [ "$n" -ge 1 ] && [ "$n" -le 28 ] || bad_schedule "pick a day from the 1st to the 28th, not '$word'"
+        [ -z "$MONTHDAY" ] || [ "$MONTHDAY" = "$n" ] || bad_schedule "one day of the month only, please"
+        MONTHDAY=$n ;;
+      [0-9]*) read_time "$word" "$before" ;;
+      everything | all) all=yes ;;
+      *)
+        n=$(new_name "$word")
+        if has_word "$KINDS" "$word" && [ -n "$(names + "$word")" ]; then n=$(names + "$word")
+        elif has_word "$(names +)" "$n"; then :
+        elif has_word "$KINDS $(names '*')" "$n"; then bad_schedule "'$word' goes only when you name it, so it is never on a schedule"
+        else bad_schedule "I do not understand '${word:0:40}'"; fi
+        for area in $n; do has_word "$WHAT" "$area" || WHAT="$WHAT $area"; done ;;
+    esac
+    before=$word
+  done
+  [ -z "$range" ] || bad_schedule "from $before to which day?"
+  [ -z "$all" ] || [ -z "$WHAT" ] || bad_schedule "everything, or only$WHAT?"
+  # "every evening"
+  [ -n "$HOW" ] || [ -z "$PART" ] || [ -z "$often" ] || [ -n "$MONTHDAY" ] || HOW=daily
+  [ -n "$HOW" ] && [ -n "$often" ] || bad_schedule "how often: daily, every monday, weekdays, weekly or monthly?"
+  [ -z "$MONTHDAY" ] || [ "$HOW" = monthly ] || bad_schedule "a day like the $MONTHDAY. needs 'monthly', and nothing else"
+  [ "$HOW" != hourly ] || [ -z "$HOUR$PART" ] || bad_schedule "hourly has no time of day"
+  [ "$HOW" = hourly ] || [ -n "$HOUR$PART" ] || NOTE="You gave no time, so I took 9:00."
+  if [ -n "$PART" ]; then fit_part_of_day
+  elif [ -n "$HOUR" ] && [ -z "$CLOCK" ] && [ "$HOUR" != 12 ]; then NOTE="Without am or pm, that is $HOUR in the morning."; fi
+  [ "$HOW" != weekly ] || [ -n "$DOW" ] || NOTE="You gave no day, so I took Monday. $NOTE"
+  [ "$HOW" != monthly ] || [ -n "$MONTHDAY" ] || NOTE="You gave no day, so I took the 1st. $NOTE"
+  MODE=${MODE:-clean} HOUR=${HOUR:-9}
+  [ "$HOW" != weekly ] || DOW=${DOW:-1}
+  [ "$HOW" != monthly ] || MONTHDAY=${MONTHDAY:-1}
+}
+
+in_words() { # what parse_schedule understood
+  local day days=""
+  for day in $DOW; do
+    set -- Sunday Monday Tuesday Wednesday Thursday Friday Saturday; shift "$day"; days="$days, $1"
+  done
+  case "$HOW" in
+    hourly) printf 'every hour' ;;
+    daily) printf 'every day at %02d:%02d' "$HOUR" "$MINUTE" ;;
+    weekly) printf 'every %s at %02d:%02d' "${days#, }" "$HOUR" "$MINUTE" ;;
+    monthly) printf 'on day %s of every month at %02d:%02d' "$MONTHDAY" "$HOUR" "$MINUTE" ;;
+  esac
+}
+
+xml() { printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'; }
+entry() { printf '<key>%s</key><string>%s</string>\n' "$1" "$(xml "$2")"; }
+moment() { # one start time, with an extra key such as Weekday
+  if [ "$HOW" = hourly ]; then echo "<dict><key>Minute</key><integer>0</integer></dict>"; return; fi
+  echo "<dict><key>Hour</key><integer>$HOUR</integer><key>Minute</key><integer>$MINUTE</integer>${1:+<key>$1</key><integer>$2</integer>}</dict>"
+}
+
+schedule() {
+  local words name path tool day
+  words=$(printf '%s' "$*" | tr '[:upper:]' '[:lower:]')
+  words=${words#schedule}; words=${words# }
+  case "$words" in
+    '')
+      if [ -e "$PLIST" ]; then
+        echo "janitor looks $(cat "$STATE/schedule" 2>/dev/null)."
+        launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || echo "But macOS has not loaded it. Set the schedule again."
+        [ ! -s "$STATE/last-run" ] || echo "Last time: $(cat "$STATE/last-run")"
+        echo "To stop: janitor schedule off"
+      else echo 'There is no schedule. To make one: janitor "run daily at 9 PM"'; fi
+      return ;;
+    off | stop | none | remove | delete | cancel)
+      launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null
+      rm -f "$PLIST" "$STATE/schedule"
+      echo "The schedule is off."
+      return ;;
+  esac
+  parse_schedule "$words"
+  # Scheduled programs do not get the PATH of your terminal.
+  path=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+  for tool in uv docker npm brew git python3; do
+    # Not "command -v": for git that finds the function in this script.
+    tool=$(type -P "$tool") || continue
+    tool=$(dirname "$tool"); case ":$path:" in *":$tool:"*) ;; *) path="$path:$tool" ;; esac
+  done
+  mkdir -p "$STATE" "$(dirname "$PLIST")" || exit 1
+  {
+    echo '<?xml version="1.0" encoding="UTF-8"?>'
+    echo '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+    echo '<plist version="1.0"><dict>'
+    entry Label "$LABEL"
+    echo '<key>ProgramArguments</key><array>'
+    for tool in /bin/bash -p "$ME" scheduled "$MODE" $WHAT; do echo "<string>$(xml "$tool")</string>"; done
+    echo '</array><key>EnvironmentVariables</key><dict>'
+    entry PATH "$path"
+    for name in JANITOR_DAYS JANITOR_IDLE_DAYS JANITOR_BIG_MB JANITOR_ROOTS; do
+      [ -z "${!name:-}" ] || entry "$name" "${!name}"
+    done
+    echo '</dict><key>StartCalendarInterval</key><array>'
+    case "$HOW" in
+      weekly) for day in $DOW; do moment Weekday "$day"; done ;;
+      monthly) moment Day "$MONTHDAY" ;;
+      *) moment ;;
+    esac
+    echo '</array>'
+    entry StandardErrorPath "$STATE/schedule-errors"
+    entry StandardOutPath /dev/null
+    echo '</dict></plist>'
+  } >"$PLIST" && plutil -lint -s "$PLIST" || { rm -f "$PLIST"; echo "janitor: could not write the schedule" >&2; exit 1; }
+  launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null
+  launchctl bootstrap "gui/$(id -u)" "$PLIST" || { rm -f "$PLIST"; echo "janitor: macOS did not accept the schedule" >&2; exit 1; }
+  { in_words; [ -z "$WHAT" ] || printf ', only for: %s' "$(echo $WHAT)"; } >"$STATE/schedule"
+  echo "janitor will look $(cat "$STATE/schedule")."
+  [ -z "$NOTE" ] || echo "$NOTE"
+  if [ "$MODE" = scan ]; then echo "It then tells you what it found. It deletes nothing."
+  else echo "It then asks in a window. Nothing is deleted without your click."; fi
+  echo "If the Mac sleeps at that time, it looks when the Mac wakes. To stop: janitor schedule off"
+}
+
+in_terminal() { # opens the Terminal with janitor in it: there it may see more, and asks area by area
+  printf '#!/bin/bash -p\nexec %q %s\n' "$ME" "$*" >"$STATE/janitor.command"
+  chmod +x "$STATE/janitor.command" && open "$STATE/janitor.command"
+}
+
+window() { # window TEXT BUTTON...: prints the button that was clicked, nothing after an hour
+  osascript - "$@" <<'END' 2>/dev/null
+on run argv
+  set theButtons to rest of argv
+  set answer to display dialog (item 1 of argv) with title "🧹 janitor" buttons theButtons default button 1 giving up after 3600
+  if gave up of answer then return ""
+  return button returned of answer
+end run
+END
+}
+
+scheduled() { # what macOS starts: look, ask, and only then clear
+  local mode="$1" areas named mb text area open="Open in Terminal" answer
+  shift
+  named="$*"; areas=$(offered ${*:-$(names +)})
+  mkdir -p "$STATE"
+  : >"$STATE/schedule-errors"
+  prepare
+  begin "scheduled $mode${named:+ $named}"
+  look $areas; wait
+  mb=$(($(sum_of "" $areas) + $(sum_of upto $areas)))
+  audit_found $areas
+  date "+%F %H:%M, up to $(human "$mb") to clear" >"$STATE/last-run"
+  hidden >"$TMP/hidden"
+  text=$(rows $areas | sort -t'|' -k1,1nr | awk -F'|' '($1 > 0 || $3 > 0) && $5 != "blocked"' \
+    | while IFS='|' read -r mb area _; do echo "$area: $(human "$mb"), $(about "$area" 6)"; done)
+  if [ -s "$TMP/hidden" ]; then
+    text="$text
+
+In the background, macOS hides these folders from me: $(sort -u "$TMP/hidden" | paste -sd, - | sed 's/,/, /g'). The Terminal can look there."
+  else open=""; fi
+  # Not worth a window.
+  [ "$mb" -ge 100 ] || [ -n "$open" ] || { audit end - 0 "nothing worth clearing"; return 0; }
+  if [ "$mode" = scan ]; then
+    audit end - 0 "$(human "$mb") safe"
+    answer=$(window "There are up to $(human "$mb") to clear. To do it, type in the Terminal: janitor clean
+
+$text" OK ${open:+"$open"})
+    [ -z "$open" ] || [ "$answer" != "$open" ] || in_terminal scan
+    return 0
+  fi
+  answer=$(window "Clear up to $(human "$mb")? This is all that goes, and how it comes back:
+
+$text" "Not now" ${open:+"$open"} Clear)
+  if [ -n "$open" ] && [ "$answer" = "$open" ]; then audit end - 0 "opened in the Terminal"; in_terminal clean $named; return; fi
+  [ "$answer" = Clear ] || { audit end - 0 "you did not click Clear"; return 0; }
+  # The window may have waited for long: look again from the start, but only for what it showed.
+  areas=$(ready $areas)
+  [ -n "$areas" ] || { audit end - 0 "nothing deleted"; return 0; }
+  rm -rf "$TMP"; prepare
+  look $areas; wait
+  clear_areas $(ready $areas) >/dev/null 2>&1
+  window "Done. $(human "$FREED") freed, $(human "$(free_mb)") free now. What went: janitor log 1" OK >/dev/null
+}
+
+# ---- tab completion
+
+completions() {
+  local commands="scan clean list agents storage log exclude include schedule help completions" words
+  words="$(names "")$KINDS"
+  case "${1:-}" in
+    zsh) cat <<END
+#compdef janitor
+_janitor() {
+  if (( CURRENT == 2 )); then compadd $commands; return; fi
+  case \$words[2] in
+    clean) compadd -- --dry-run --yes $words ;;
+    list) compadd large $words ;;
+    help) compadd areas settings $commands $words ;;
+    exclude | include) compadd $words; _files ;;
+    schedule) compadd off ;;
+    completions) compadd zsh bash ;;
+  esac
+}
+_janitor "\$@"
+END
+      ;;
+    bash) cat <<END
+_janitor() {
+  local words="" now="\${COMP_WORDS[COMP_CWORD]}"
+  if [ "\$COMP_CWORD" = 1 ]; then words="$commands"; else
+    case "\${COMP_WORDS[1]}" in
+      clean) words="--dry-run --yes $words" ;;
+      list) words="large $words" ;;
+      help) words="areas settings $commands $words" ;;
+      exclude | include) words="$words" ;;
+      schedule) words="off" ;;
+      completions) words="zsh bash" ;;
+    esac
+  fi
+  COMPREPLY=(\$(compgen -W "\$words" -- "\$now"))
+}
+complete -o default -F _janitor janitor
+END
+      ;;
+    *) echo "janitor completions: zsh or bash" >&2; exit 2 ;;
+  esac
+}
+
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-dumb}" != dumb ]; then
+  BOLD=$(printf '\033[1m') DIM=$(printf '\033[2m') OFF=$(printf '\033[0m')
+  GREEN=$(printf '\033[1;32m') YELLOW=$(printf '\033[1;33m') BLUE=$(printf '\033[1;34m') RED=$(printf '\033[1;31m')
+else
+  BOLD="" DIM="" GREEN="" YELLOW="" BLUE="" RED="" OFF=""
+fi
+# Only on a screen: programs that read the output do not expect it.
+if [ -t 1 ] && [ "${TERM:-dumb}" != dumb ]; then BROOM="🧹 "; else BROOM=""; fi
+# Safe; only by name or not now; never deleted. The shapes tell them apart without colours too.
+DOT="${GREEN}•${OFF}" RING="${YELLOW}◦${OFF}" KEEP="${BLUE}◆${OFF}"
+
+for arg in "$@"; do case "$arg" in -h | --help) help "$([ "$1" = "$arg" ] || echo "$1")"; exit ;; esac; done
+if is_schedule "$@"; then schedule "$@"; exit; fi
+case "${1:-}" in
+  scan)
+    shift
+    [ $# = 0 ] || stop "a scan always covers everything. One area or group: janitor list NAME" 2
+    scan ;;
+  list) shift; list "$@" ;;
+  clean) shift; clean "$@" ;;
+  agents) shift; only agents 0 "$@"; agents ;;
+  storage) shift; only storage 0 "$@"; storage ;;
+  scheduled) shift; scheduled "$@" ;;
+  exclude) shift; exclude "$@" ;;
+  include) shift; include "$@" ;;
+  --version) echo "janitor $VERSION" ;;
+  log) shift; log "$@" ;;
+  completions) shift; completions "$@" ;;
+  "") usage ;;
+  help) shift; help "$@" ;;
+  *) stop "there is no command '$(plain "$1")'. $(meant "$1")" 2 ;;
+esac
