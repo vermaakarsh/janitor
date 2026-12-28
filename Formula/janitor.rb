@@ -3,7 +3,7 @@ class Janitor < Formula
   desc "Clear disk space that coding tools and AI agents leave behind"
   homepage "https://github.com/vermaakarsh/janitor"
   url "https://github.com/vermaakarsh/janitor/archive/refs/tags/v0.7.0.tar.gz"
-  sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+  sha256 "65cb9182736188786793ccea0009c900532046821a95c1ba5caa93c5df986f0a"
   license "MIT"
 
   depends_on :macos
