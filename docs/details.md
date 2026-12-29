@@ -39,6 +39,8 @@ pushed or on another branch, and git ignores nothing in them but what tools make
 or a local database keeps a checkout, also inside `dist`. One without a branch goes only if a branch has all its
 commits. The branch always stays. `janitor list worktrees` also shows which stay, and why.
 
+**Virtual environments** keep the caches in them, whatever their name: they belong to its packages.
+
 **Packages** (`node_modules`, `.venv`) go only if a lock file says what to install. What you installed or changed in
 them by hand does not come back.
 
@@ -75,7 +77,8 @@ decide how much of it goes, so its sizes carry a `<`.
 - `janitor list NAME` shows the folders behind a line, `janitor list large` all large files.
 - 1 GB is 1000 MB, as macOS counts. The totals are those of System Settings. Space that macOS calls *purgeable* counts
   as available there; what is free right now stands beside it.
-- The first scan, and the first after a clean-up, measures the whole disk and takes up to a minute.
+- The first scan, the first after a clean-up, and one every three days measure the whole disk and take up to a minute.
+  In between, the parts of the bar can be up to three days old. `janitor storage` measures all of them anew.
 
 **Likely duplicates** are large files with the same name and exactly the same size in different places, such as an AI
 model in two projects. Janitor never deletes them: you decide which copy you need. It does not compare the contents. To
@@ -136,13 +139,21 @@ Variables of your shell, for example `JANITOR_DAYS=14 janitor scan`. A schedule 
 
 | Variable | Default | |
 |---|---|---|
-| `JANITOR_ROOTS` | folders such as `~/code` or `~/Documents/GitHub` | where your projects are, split by `:` |
+| `JANITOR_ROOTS` | see below | where your projects are, split by `:`; then it looks nowhere else |
 | `JANITOR_DAYS` | 3 | days for which build folders, checkouts, logs and updates must be unchanged |
 | `JANITOR_IDLE_DAYS` | 30 | the same for idle projects, older IDE versions and `app-caches`; at least 7 |
 | `JANITOR_BIG_MB` | 200 | from which size on a file counts as large |
 | `NO_COLOR` | | no colours and no animation |
 
-Projects in another place are not found by themselves: `JANITOR_ROOTS="$HOME/Desktop/My Repos" janitor scan`
+**Where it finds projects:** git repositories that lie right in your home folder or in Documents, and everything in
+folders there with names such as `code`, `projects`, `src` or `GitHub`. For any other place, name it:
+`JANITOR_ROOTS="$HOME/Desktop/My Repos" janitor scan`. To keep it that way, put
+`export JANITOR_ROOTS="$HOME/Desktop/My Repos"` into `~/.zshrc`.
+
+**When macOS blocks Documents, Downloads or Desktop,** janitor says so and goes on with the rest. The first time, macOS
+asks whether your terminal app may read them. To change the answer: System Settings, Privacy & Security, Files &
+Folders, then the app you type in. Full Disk Access is not needed for this. A schedule runs outside the terminal and
+may not read them at all; it then offers to go on in the Terminal.
 
 ## Security
 
