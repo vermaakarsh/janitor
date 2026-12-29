@@ -1,6 +1,10 @@
 #!/bin/bash
 # Runs janitor against made-up projects in a throwaway home folder. Your files are not touched.
 set -u
+# GitHub starts this with SIGPIPE ignored. Then every tool complains whose reader has seen enough. In a terminal, and
+# when macOS starts a schedule, it ends in silence, so test it that way.
+if [ "${JANITOR_TEST:-}" != again ]; then JANITOR_TEST=again exec /usr/bin/perl -e '$SIG{PIPE} = "DEFAULT"; exec @ARGV' /bin/bash "$0" "$@"; fi
+unset JANITOR_TEST
 J="$(cd "$(dirname "$0")" && pwd)/janitor"
 T=$(cd "$(mktemp -d)" && pwd -P) || exit 1
 # Two of these started a sleep of their own, which would keep the output of this test open.

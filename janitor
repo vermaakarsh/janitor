@@ -2094,7 +2094,9 @@ END
       head -3 "$TMP/duplicates" | duplicates_table 60
     fi
   fi
-  if cat "$TMP"/keep-* | grep -qv '^0|'; then title "Kept" ""; cat "$TMP"/keep-* | plain_table; fi
+  # Not grep -q: it stops at the first line, and cat can then complain that nobody reads the rest.
+  cat "$TMP"/keep-* | grep -v '^0|' >"$TMP/kept"
+  if [ -s "$TMP/kept" ]; then title "Kept" ""; plain_table <"$TMP/kept"; fi
   if [ -s "$TMP/mine" ] || [ -n "$(excluded_areas)" ]; then title "Excluded" ""; show_excluded <"$TMP/mine"; fi
   hidden | sort -u >"$TMP/hidden"
   if [ -s "$TMP/hidden" ]; then
