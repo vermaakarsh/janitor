@@ -2,7 +2,7 @@
 # janitor: find and clear what coding tools and agents leave behind on this Mac.
 # -p: take no functions and no start-up file from the environment.
 set -u
-VERSION=0.8.0
+VERSION=0.9.0
 
 stop() { echo "janitor: $1" >&2; exit "${2:-1}"; }
 [ "$(/usr/bin/id -u)" != 0 ] || stop "do not run me with sudo: I only clear what is yours"
@@ -356,7 +356,7 @@ Settings are variables of your shell. For one run: JANITOR_DAYS=14 janitor scan
   JANITOR_DAYS=$DAYS         days for which build folders, checkouts, logs and updates must be unchanged
   JANITOR_IDLE_DAYS=$IDLE_DAYS   the same for idle projects, older IDE versions and app-caches; at least 7
   JANITOR_BIG_MB=$BIG_MB     from which size on a file counts as large
-  JANITOR_ROOTS=...      where your projects are, split by ":"; else the usual folders, such as ~/Projects
+  JANITOR_ROOTS=...      where your projects are, split by ":"; else what lies in your home folder, in Documents, or in code, GitHub and the like there
   NO_COLOR=1             no colours and no animation
 A schedule keeps the JANITOR settings that it was made with.
 END
@@ -2943,6 +2943,13 @@ In the background, macOS hides these folders from me: $(sort -u "$TMP/hidden" | 
 
 $text" OK ${open:+"$open"})
     [ -z "$open" ] || [ "$answer" != "$open" ] || in_terminal scan
+    return 0
+  fi
+  if [ -z "$(ready $areas)" ]; then
+    # Only the hidden folders are left to look into.
+    audit end - 0 "nothing to clear in what may be read"
+    answer=$(window "There is nothing to clear in what I can see.$text" OK "$open")
+    [ "$answer" != "$open" ] || in_terminal clean $named
     return 0
   fi
   answer=$(window "Clear $what? This is all that goes, and how it comes back:

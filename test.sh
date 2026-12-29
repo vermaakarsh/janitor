@@ -662,6 +662,8 @@ chmod 000 "$B/Documents"; HOME="$B" "$J" list python >"$T/rights" 2>&1; chmod 75
 # A scheduled run never waits for an answer to a question of macOS, and writes down what it skipped.
 touch "$T/asks"; rm -f "$T/click"; from=$(date +%s); HOME="$B" "$T/mac-says-no" scheduled clean updaters python; rm "$T/asks"
 [ $(($(date +%s) - from)) -lt 30 ] || { echo "FAIL, a scheduled run waited for macOS"; bad=1; }
+mv "$B/Library/Caches/x-updater" "$T/away"; echo Clear >"$T/click"; HOME="$B" "$T/mac-says-no" scheduled clean updaters python; mv "$T/away" "$B/Library/Caches/x-updater"
+tail -1 "$B/.local/state/janitor/audit.tsv" | grep -q "nothing to clear in what may be read" || { echo "FAIL, a schedule asks about nothing"; bad=1; }
 grep -q "skipped.*may not be read: $B/Documents" "$B/.local/state/janitor/audit.tsv" || { echo "FAIL, the log does not say that Documents was skipped"; bad=1; }
 
 # ---- many caches: several at once, each with its checks; those in a virtual environment stay, whatever its name
@@ -672,6 +674,68 @@ env -u NO_COLOR TERM=xterm-256color script -q /dev/null "$J" clean --yes python 
 kept "$M/m7/__pycache__/new"; kept "$M/tracked/__pycache__/saved.pyc"; kept "$M/tools/env/lib/a/__pycache__"; gone "$M/venv/lib/a/__pycache__"
 grep -q "Clearing python: 40 of" "$T/progress" || { echo "FAIL, does not say how far it is"; bad=1; }
 "$J" clean --yes python 2>&1 | grep -q Clearing && { echo "FAIL, progress went into a file"; bad=1; }
+
+# ---- the last checks before something goes, each on its own: here a scan that found the wrong thing does not help
+# with "patched LINE": the program with one line of code put in, for what cannot be made to fail otherwise
+patched() { P_LINE="$1" perl -pe 'print "$ENV{P_LINE}\n" if /^# Other tools come from PATH/' "$J"; }
+sed '/^if \[ -t 1 \]/,$d' "$J" >"$T/library"
+Y="$T/last"; mkdir -p "$Y/code" "$Y/Library/Caches"; pro "$Y/code/app"; A2="$Y/code/app"
+mkdir -p "$A2/busy/__pycache__" "$A2/new/__pycache__" "$A2/saved/__pycache__" "$A2/stuck/__pycache__" "$A2/closed/__pycache__/in" "$A2/repo/__pycache__" "$Y/plain/__pycache__" "$Y/code/shut/x/__pycache__" "$T/elsewhere/p/__pycache__" "$Y/Library/Caches/com.drata.agent.ShipIt" "$Y/Library/Caches/good-updater" "$Y/Library/Caches/new-updater"
+touch "$A2/saved/__pycache__/s.pyc" "$A2/stuck/__pycache__/f"; git -C "$A2" add -f saved; git -C "$A2" commit -qm s; git init -q "$A2/repo/__pycache__/mine"; ln -s "$A2/pkg/__pycache__" "$A2/__pycache__"; ln -s "$T/elsewhere" "$Y/code/away"
+find "$Y" "$T/elsewhere" -exec touch -h -t 202001010000 {} +; touch "$A2/new/__pycache__/n" "$Y/Library/Caches/new-updater/n"; chflags uchg "$A2/stuck/__pycache__/f"; chmod 000 "$A2/closed/__pycache__/in"
+HOME="$Y" "$J" exclude "$Y/code/shut" >/dev/null; (cd "$A2/busy" && exec sleep 90) >/dev/null 2>&1 & inside=$!; disown "$inside"; sleep 0.5
+last() { # AREA PATH: what "remove" says about it, past every scan. Not as an argument: a path in a command line is in use.
+  HOME="$Y" AT="$1" WHAT="$2" /bin/bash -c '. "$1"; BOLD= OFF= DIM= YELLOW=; RUN=test; mkdir -p "$STATE"; workspace; load_excluded; look_who_works; NOW=$AT; : >"$TMP/each-$AT"; remove "$WHAT"' x "$T/library" 2>&1; }
+refuses() { # AREA PATH REASON
+  local said; said=$(last "$1" "$2"); kept "$2"; echo "$said" | grep -qF -- "$3" || { echo "FAIL, no last check \"$3\" for $2: $said"; bad=1; }; }
+refuses python "$A2/busy/__pycache__" "changed or in use"
+refuses python "$A2/new/__pycache__" "changed or in use"
+refuses python "$A2/saved/__pycache__" "git cannot read the project"
+refuses python "$A2/repo/__pycache__" "changed or in use"
+refuses python "$A2/closed/__pycache__" "changed or in use"
+refuses python "$A2/stuck/__pycache__" "could not remove all of it"
+refuses python "$A2/__pycache__" "it is a link"
+refuses python "$Y/plain/__pycache__" "git cannot read the project"
+refuses python "$Y/code/away/p/__pycache__" "really lies outside your home folder"
+refuses python "$Y/code/shut/x/__pycache__" "excluded"
+refuses python "$A2/pkg" "not a place that python may clear"
+refuses python "$A2/pkg/../pkg/__pycache__" "not a place that python may clear"
+refuses updaters "$Y/Library/Caches/com.drata.agent.ShipIt" "belongs to a security tool"
+refuses updaters "$Y/Library/Caches/new-updater" "changed since the scan"
+last python "$A2/pkg/__pycache__" >/dev/null; gone "$A2/pkg/__pycache__"; last updaters "$Y/Library/Caches/good-updater" >/dev/null; gone "$Y/Library/Caches/good-updater"
+kill "$inside"; chflags nouchg "$A2/stuck/__pycache__/f"; chmod 755 "$A2/closed/__pycache__/in"
+
+# Names that mean something to a shell are only names.
+for name in "a b" "it's" '$(touch started)' '*' '[a]' '-rf' '`id`' 'x;y'; do mkdir -p "$A2/odd/$name/__pycache__"; done; mkdir -p "$A2/odd/a"; touch "$A2/odd/a/keep"; mkdir -p "$A2/odd/line${nl}break/__pycache__"; find "$A2/odd" -exec touch -h -t 202001010000 {} +
+HOME="$Y" "$J" clean --yes python >/dev/null; for name in "a b" "it's" '$(touch started)' '*' '[a]' '-rf' '`id`' 'x;y'; do gone "$A2/odd/$name/__pycache__"; done; kept "$A2/odd/a/keep"; kept "$A2/odd/line${nl}break/__pycache__"
+
+# When it cannot see what runs, it deletes nothing at all.
+mkdir -p "$A2/pkg/__pycache__"; touch -t 202001010000 "$A2/pkg/__pycache__"
+for broken in 'lsof() { return 1; }' 'ps() { return 1; }'; do patched "$broken" >"$T/broken"; chmod +x "$T/broken"
+  HOME="$Y" "$T/broken" clean --yes python >"$T/said" 2>&1; [ $? = 1 ] && grep -q "so I stop here" "$T/said" || { echo "FAIL, goes on although it cannot see what runs: $broken"; bad=1; }; kept "$A2/pkg/__pycache__"; done
+
+# Every editor, browser and app: open, its caches stay; closed, they go. Only made-up apps count here, not yours.
+patched "ps() { /bin/ps \"\$@\" | /usr/bin/grep -F '$T'; }" >"$T/apart"; chmod +x "$T/apart"
+while IFS='|' read -r area app support _ cache; do
+  O="$T/apps-$area"; if [ -n "$support" ]; then where="$O/Library/Application Support/$support/GPUCache"; else where="$O/Library/Caches/$cache"; fi
+  mkdir -p "$where"; touch "$where/x"; [ -z "$support" ] || { mkdir -p "$O/Library/Application Support/$support/User"; touch "$O/Library/Application Support/$support/User/settings.json"; }
+  (cd "$T" && exec -a "$T/${app%%;*}.app/Contents/MacOS/x" sleep 60) >/dev/null 2>&1 & open=$!; disown "$open"; sleep 0.3
+  HOME="$O" "$T/apart" clean --yes "$area" >"$T/said" 2>&1; kept "$where/x"; grep -q "quit ${app%%;*} first" "$T/said" || { echo "FAIL, does not say that ${app%%;*} is open"; bad=1; }
+  kill "$open"; sleep 0.3; HOME="$O" "$T/apart" clean --yes "$area" >/dev/null 2>&1; gone "$where"; [ -z "$support" ] || kept "$O/Library/Application Support/$support/User/settings.json"
+done < <(sed -n '/^EDITORS="/,/"$/p' "$J" | sed 's/^EDITORS="//; s/"$//')
+O="$T/apps-cursor"; mkdir -p "$O/Library/Application Support/Cursor/snapshots/a"; HOME="$O" "$T/apart" clean --yes ides >/dev/null 2>&1; kept "$O/Library/Application Support/Cursor/snapshots/a"; HOME="$O" "$T/apart" clean --yes cursor-history >/dev/null 2>&1; gone "$O/Library/Application Support/Cursor/snapshots"
+
+# Docker's build cache goes with its group, images do not; git has the last word on a checkout.
+truncate -s 0 "$T/calls"; "$J" clean --yes containers >/dev/null; grep -q "docker builder prune -f" "$T/calls" && ! grep -q "docker image prune" "$T/calls" || { echo "FAIL, wrong part of Docker cleared"; bad=1; }
+git -C "$A2" worktree add -q "$Y/code/extra" -b extra; find "$Y/code/extra" "$A2/.git/worktrees" -exec touch -h -t 202001010000 {} +; chflags uchg "$Y/code/extra/Cargo.toml"
+HOME="$Y" "$J" clean --yes worktrees >"$T/said" 2>&1; kept "$Y/code/extra/Cargo.toml"; grep -q "git refused" "$T/said" || { echo "FAIL, does not say that git refused"; cat "$T/said"; bad=1; }; chflags nouchg "$Y/code/extra/Cargo.toml"
+
+# Stopped in the middle of many: the rest stays, nothing goes on in the background.
+for i in $(seq 60); do mkdir -p "$A2/s$i/__pycache__"; done; find "$A2" -path '*/s*/__pycache__' -exec touch -t 202001010000 {} +
+patched 'rm() { case "$*" in *__pycache__*) sleep 1 ;; esac; /bin/rm "$@"; }' >"$T/slowly"; chmod +x "$T/slowly"
+HOME="$Y" perl -e 'setpgrp; $SIG{INT} = "DEFAULT"; exec @ARGV' "$T/slowly" clean --yes python >"$T/said" 2>&1 & run=$!
+for i in $(seq 150); do [ "$(ls -d "$A2"/s*/__pycache__ 2>/dev/null | wc -l)" -ge 60 ] || break; sleep 0.1; done; kill -INT -"$run"; wait "$run"; [ $? = 130 ] || { echo "FAIL, no exit code 130 when many are cleared"; bad=1; }
+left=$(ls -d "$A2"/s*/__pycache__ | wc -l); [ "$left" -gt 20 ] || { echo "FAIL, went on after Ctrl-C, $left left"; bad=1; }; sleep 2; [ "$(ls -d "$A2"/s*/__pycache__ | wc -l)" = "$left" ] || { echo "FAIL, still clearing after Ctrl-C"; bad=1; }
 
 # ---- likely duplicates: same name and size, in different places; only shown
 U="$HOME/Movies/d"; mkdir -p "$U/a" "$U/b" "$U/c" "$D/private/d"
