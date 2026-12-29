@@ -12,7 +12,9 @@ For every release, here for version 0.8.0:
 
 1. On `dev`, set `VERSION` in `janitor`. Run `./test.sh`, commit and push. Leave the recipe alone.
 2. Open a pull request from `dev` to `main`. When the tests pass, merge it with a merge commit, not a squash: then
-   both branches keep the same history. Bring `dev` up to date: `git switch dev`, `git pull origin main`, `git push`.
+   both branches keep the same history. Merge it like this, because the button on the website can put your private
+   e-mail address into the commit:
+   `gh pr merge NUMBER --merge --author-email "$(git config user.email)"`. Bring `dev` up to date: `git switch dev`, `git pull origin main`, `git push`.
 3. Tag `main`: `git switch main`, `git pull`, `git tag -s v0.8.0 -m "janitor 0.8.0"`, `git push origin v0.8.0`.
 4. Make the release on GitHub: `gh release create v0.8.0 --verify-tag --title "janitor 0.8.0" --notes "..."`.
 5. Get the checksum of the archive:
