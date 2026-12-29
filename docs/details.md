@@ -75,7 +75,8 @@ decide how much of it goes, so its sizes carry a `<`.
 - `janitor list NAME` shows the folders behind a line, `janitor list large` all large files.
 - 1 GB is 1000 MB, as macOS counts. The totals are those of System Settings. Space that macOS calls *purgeable* counts
   as available there; what is free right now stands beside it.
-- The first scan, and the first after a clean-up, measures the whole disk and takes up to a minute.
+- The first scan, the first after a clean-up, and one every three days measure the whole disk and take up to a minute.
+  In between, the parts of the bar can be up to three days old. `janitor storage` measures all of them anew.
 
 **Likely duplicates** are large files with the same name and exactly the same size in different places, such as an AI
 model in two projects. Janitor never deletes them: you decide which copy you need. It does not compare the contents. To
