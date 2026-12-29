@@ -2,7 +2,7 @@
 # janitor: find and clear what coding tools and agents leave behind on this Mac.
 # -p: take no functions and no start-up file from the environment.
 set -u
-VERSION=0.7.0
+VERSION=0.8.0
 
 stop() { echo "janitor: $1" >&2; exit "${2:-1}"; }
 [ "$(/usr/bin/id -u)" != 0 ] || stop "do not run me with sudo: I only clear what is yours"
@@ -200,6 +200,63 @@ $HOME/.local/state/goose/logs
 $HOME/.cache/amp/logs
 $HOME/.continue/index"
 
+# Security, device management, VPN, password managers and backup: a company may manage these, so janitor leaves
+# all of theirs alone. In doubt too: see by_security_tools.
+# name|how its bundle ids begin, split by ";"|names of its folders and installers, small letters and digits only|source
+# The source is the Homebrew cask with these names and ids, or the page of the maker.
+SECURITY_TOOLS="1Password|com.1password;com.agilebits;2bua8c4s2c.com.1password|1password|cask 1password, 1password@7
+Acronis|com.acronis|acronis|cask acronis-true-image
+AdGuard VPN|com.adguard.mac.vpn|adguardvpn|cask adguard-vpn
+Arq|com.haystacksoftware|arq;arqagent|cask arq
+Avast|com.avast|avast|cask avast-security
+Backblaze|com.backblaze|backblaze|cask backblaze
+Bitwarden|com.bitwarden|bitwarden|cask bitwarden
+Carbon Copy Cloner|com.bombich|carboncopycloner|cask carbon-copy-cloner
+Cloudflare WARP|com.cloudflare.1dot1dot1dot1;com.cloudflare.warp|cloudflarewarp|cask cloudflare-warp
+CrashPlan|com.crashplan|crashplan|cask crashplan
+CrowdStrike Falcon|com.crowdstrike|crowdstrike;falconsensor|hexnode.com: deploy CrowdStrike Falcon
+CyberGhost|com.cyberghostsrl|cyberghost|cask cyberghost-vpn
+Drata|com.drata|drataagent|cask drata-agent
+Druva inSync|com.druva|insync;insyncclient;druva|cask druva-insync
+Duo|com.duo.connect;com.duosecurity|duo;duodesktop;duoconnect|cask duo-connect, duo-desktop
+Enpass|in.sinew|enpass|cask enpass
+ESET|com.eset|eset|cask eset-cyber-security
+ExpressVPN|com.express.vpn|expressvpn|cask expressvpn
+Fleet|com.fleetdm|fleetdesktop|cask fleet-desktop
+GlobalProtect, Cortex XDR|com.paloaltonetworks|globalprotect;cortexxdr|docs.paloaltonetworks.com: system extensions
+Jamf|com.jamf;com.jamfsoftware|jamf;jamfconnect|learn.jamf.com: components installed on computers
+JumpCloud|com.jumpcloud|jumpcloud|cask jumpcloud-password-manager
+KeePassXC|org.keepassxc;org.keepassx|keepassxc|cask keepassxc
+Keeper|com.keepersecurity|keeperpasswordmanager|cask keeper-password-manager
+LastPass|com.lastpass|lastpass|cask lastpass
+Little Snitch|at.obdev|littlesnitch|cask little-snitch
+LuLu|com.objective-see|lulu|cask lulu
+Malwarebytes|com.malwarebytes|malwarebytes|cask malwarebytes
+Microsoft Defender|com.microsoft.wdav|microsoftdefender|cask microsoft-office
+Mullvad VPN|net.mullvad|mullvadvpn|cask mullvad-vpn
+NetBird|io.netbird|netbird|cask netbird-app
+NordPass, NordVPN|com.nordsec;com.nordvpn|nordpass;nordvpn|cask nordpass, nordvpn
+Okta Verify|com.okta|oktaverify|cask okta-verify
+OpenVPN Connect|org.openvpn|openvpnconnect;openvpn|cask openvpn-connect
+Perimeter 81|com.perimeter81;com.perimeter81d|perimeter81|cask perimeter81
+Private Internet Access|com.privateinternetaccess|privateinternetaccess|cask private-internet-access
+Proton Pass, Proton VPN|me.proton.pass;ch.protonvpn|protonpass;protonvpn|cask proton-pass, protonvpn
+RoboForm|com.sibersystems|roboform|cask roboform
+Santa|com.northpolesec|santa|cask santa
+SentinelOne|com.sentinelone|sentinelone;sentinelagent|campus.barracuda.com: SentinelOne on macOS
+Sophos|com.sophos|sophos|docs.sophos.com: security permissions on macOS
+SuperDuper|com.shirtpocket|superduper|cask superduper
+Surfshark|com.surfshark|surfshark|cask surfshark
+Symantec VIP|com.symantec|vipaccess|cask vip-access
+Tailscale|io.tailscale;com.tailscale|tailscale|cask tailscale-app
+Tunnelblick|net.tunnelblick|tunnelblick|cask tunnelblick
+Twingate|com.twingate|twingate|cask twingate
+Viscosity|com.viscosityvpn;com.sparklabs|viscosity|cask viscosity
+Windscribe|com.windscribe|windscribe|cask windscribe
+Workspace ONE|com.airwatch|workspaceoneintelligenthub|cask workspace-one-intelligent-hub
+Yubico|com.yubico|yubicoauthenticator|cask yubico-authenticator
+ZeroTier|com.zerotier|zerotier;zerotierone|cask zerotier-one"
+
 names() { # names MARK [GROUP]: the areas with this mark ("" for any)
   echo "$AREAS" | awk -F'|' -v m="$1" -v g="${2:-}" '(m == "" || $3 == m) && (g == "" || $1 == g) {printf "%s ", $2}'
 }
@@ -216,6 +273,7 @@ ${BOLD}Show$OFF (deletes nothing)
   janitor list cursor                the folders of an area, largest first
   janitor list git                   the same for a group; its number works too: janitor list 4
   janitor list large                 files over $BIG_MB MB in Downloads, Documents, Movies...
+  janitor list duplicates            large files that are likely there twice; never deleted
   janitor agents                     the coding agents on this Mac and all they store, chats too
   janitor log                        what was scanned and deleted; janitor log 1: the last run in full
 
@@ -223,7 +281,7 @@ ${BOLD}Clear$OFF (asks before each area)
   janitor clean                      everything that is safe
   janitor clean 4                    a group by its number
   janitor clean git cursor           groups or areas by name
-  janitor clean --dry-run ...        show every folder that would go; deletes nothing
+  janitor clean --dry-run ...        show what would go, and stop there; deletes nothing
   janitor clean --yes ...            without questions; a group then means its safe areas
 
 ${BOLD}Leave alone$OFF
@@ -276,7 +334,8 @@ janitor scan looks through all areas. janitor list shows the folders of one of t
   $KEEP stays: only shown, or on your list of exclusions
   < at most: the tool that looks after it decides how much of it goes
 
-The table at the end shows from which group the space comes. Its columns add up to the size of the group.
+The table at the end shows from which group the space comes. Its columns add up to the size of the group. "At
+most" is what a plain janitor clean covers too, but uv, Homebrew or Docker decide how much of it goes.
 END
 }
 
@@ -345,13 +404,22 @@ help() {
       echo "janitor storage measures the whole disk, not only what can go. A scan shows the same bar in short."; return ;;
     agents) help_agents; return ;;
     settings) help_settings; return ;;
+    duplicates) echo "Files over $BIG_MB MB with the same name and exactly the same size in different places. Only shown: which"
+      echo "copy you need is for you to decide. The size in the title is what all copies but one take. Their contents"
+      echo "are not compared. To do that: shasum -a 256 FILE FILE"
+      echo "Copies made in the Finder can share their space on the disk. Then deleting one frees less, or nothing."; return ;;
+    security-tools | security) echo "janitor leaves alone what belongs to security, device management, VPN, password and backup tools,"
+      echo "because a company may manage them: updates, caches, logs and installers. janitor list security-tools shows"
+      echo "what it found. Their own names count, and any folder with VPN, password or antivirus in its name:"
+      echo "$SECURITY_TOOLS" | awk -F'|' '{ s = s (s ? ", " : "") $1 } END { print s "." }' | fold -s -w 100 | sed 's/^/  /'
+      echo "Another one: janitor exclude FOLDER"; return ;;
     completions) echo 'For zsh, in a folder of your $fpath: janitor completions zsh >_janitor'
       echo 'For bash, in ~/.bash_profile: eval "$(janitor completions bash)"'
       echo "Homebrew does this for you."; return ;;
     clean) usage | sed -n '/^.*Clear/,/^$/p'
       echo "At each question: y yes, n no, a yes to all safe ones from here, q quit. Nothing goes before the last answer."; return ;;
     exclude | include) usage | sed -n '/^.*Leave alone/,/^$/p'
-      echo "Git worktrees of an excluded repository are left alone too, and the logs that Claude Code keeps for it. You can also edit the list: $EXCLUDE"
+      echo "Git worktrees of an excluded repository are left alone too, and the logs and work files that Claude Code keeps for it. You can also edit the list: $EXCLUDE"
       echo "Put quotes around a name with spaces: janitor exclude ~/Documents/\"my work\""; return ;;
     schedule) usage | sed -n '/^.*Schedule/,/^$/p'
       cat <<END
@@ -628,10 +696,11 @@ project_names() { # folders -> how the names of their logs begin, as patterns
   done | LC_ALL=C sed -E $'s/[^A-Za-z0-9\x80-\xff]/-/g; s/[\x80-\xff]+/-+/g' | LC_ALL=C sort -u
 }
 
-without_logs() { # drops the logs of excluded projects, and of folders in them
-  LC_ALL=C awk -v names="$TMP/excluded-names" -v root="$PROJECT_LOGS/" '
+without_logs() { # drops the logs and work files of excluded projects, and of folders in them
+  LC_ALL=C awk -v names="$TMP/excluded-names" -v logs="$PROJECT_LOGS/" -v work="$AGENT_TMP/" '
     BEGIN { while ((got = (getline line < names)) > 0) { all[++n] = tolower(line) }; if (got < 0) exit 1 }
-    index($0, root) == 1 { name = tolower(substr($0, length(root) + 1)); sub(/\/.*/, "", name)
+    { root = index($0, logs) == 1 ? logs : index($0, work) == 1 ? work : "" }
+    root != "" { name = tolower(substr($0, length(root) + 1)); sub(/\/.*/, "", name)
       for (i = 1; i <= n; i++) {
         if (name ~ ("^" all[i] "(-|$)")) next
         # Claude cuts long names, so the name may end before that of the folder does.
@@ -644,6 +713,31 @@ outside() { # drops paths that are in the list $1, lie below an entry, or hold o
   awk -v list="$1" '
     BEGIN { while ((got = (getline line < list)) > 0) no[++n] = tolower(line) "/"; if (got < 0) exit 1 }
     { p = tolower($0) "/"; for (i = 1; i <= n; i++) if (index(p, no[i]) == 1 || index(no[i], p) == 1) next; print }'
+}
+by_security_tools() { # by_security_tools yes|no: those paths that are theirs, or all others
+  # Only where apps keep caches, logs and installers: a project of yours may be called "santa".
+  LC_ALL=C tools="$SECURITY_TOOLS" awk -v want="$1" -v caches="$LIB/Caches/" -v apps="$APPS/" -v logs="$LIB/Logs/" -v downloads="$HOME/Downloads/" '
+    BEGIN { n = split(ENVIRON["tools"], row, "\n"); if (!n) exit 1
+      for (i = 1; i <= n; i++) { split(row[i], f, "|")
+        k = split(f[2], part, ";"); for (j = 1; j <= k; j++) id[part[j]]
+        k = split(f[3], part, ";"); for (j = 1; j <= k; j++) name[part[j]] } }
+    function theirs(s,    i, plain) {
+      s = tolower(s)
+      for (i in id) if (s == i || index(s, i ".") == 1) return 1
+      sub(/\.(dmg|pkg|mpkg|xip|zip)$/, "", s); sub(/\.shipit$/, "", s); sub(/[-_ ]updater$/, "", s)
+      # No name on the list, but one that says what it is. "pwm" is short for password manager, as in com.jumpcloud.pwm.
+      if (s ~ /vpn|pwm|password|antivirus|anti-virus|endpoint.?(security|protection)|keychain/) return 1
+      sub(/[-_ ]v?[0-9]+([._-][0-9]+)*([-_ .].*)?$/, "", s); plain = s; gsub(/[^a-z0-9]/, "", plain)
+      # Short names could begin another word, so those must fit as a whole.
+      for (i in name) if (plain == i || (length(i) >= 6 && index(plain, i) == 1)) return 1
+      return 0 }
+    { found = 0; rest = ""
+      if (index($0, caches) == 1) rest = substr($0, length(caches) + 1)
+      else if (index($0, logs) == 1) rest = substr($0, length(logs) + 1)
+      else if (index($0, apps) == 1) rest = substr($0, length(apps) + 1)
+      else if (index($0, downloads) == 1) rest = substr($0, length(downloads) + 1)
+      k = split(rest, part, "/"); for (j = 1; j <= k; j++) if (theirs(part[j])) found = 1
+      if (found == (want == "yes")) print }'
 }
 allowed() { outside "$TMP/excluded" | without_logs; }
 is_excluded() { [ -z "$(echo "$1" | allowed)" ]; }
@@ -1367,6 +1461,25 @@ list_large() { # "MB<tab>path" of big files in the usual folders
   done | allowed | each_size | sort -rn | awk -F'\t' '{printf "%d\t%s\n", $1 * 1024 / 1000000, $2}'
 }
 
+list_duplicates() { # "extra KB<tab>KB of one copy<tab>number<tab>name<tab>path..." from "MB<tab>path" lines, the most space first
+  # The same name and the same number of bytes. What a file holds is not compared: that would mean reading all of it.
+  local path name
+  cut -f2 | tr '\n' '\0' | xargs -0 /usr/bin/stat -f '%z%t%d:%i%t%N' 2>/dev/null | awk -F'\t' '
+    # A second name for the same file takes no space of its own.
+    seen[$2]++ { next }
+    { n = split($3, part, "/"); key = $1 "\t" part[n]; count[key]++; paths[key] = paths[key] "\t" $3; size[key] = $1; name[key] = part[n] }
+    END { for (k in count) if (count[k] > 1) printf "%.0f\t%.0f\t%d\t%s%s\n", (count[k] - 1) * size[k] / 1024, size[k] / 1024, count[k], name[k], paths[k] }' \
+    | sort -t$'\t' -k1,1nr -k4
+}
+
+duplicates_table() { # duplicates_table WIDTH, lines of list_duplicates on stdin
+  local extra kb count name paths path
+  while IFS=$'\t' read -r extra kb count name paths; do
+    line "$KEEP" "$count copies" $(((kb * 1024 + 999999) / 1000000)) "$(plain "$name")"
+    echo "$paths" | tr '\t' '\n' | while IFS= read -r path; do printf '%35s%s\n' "" "$(shorten "$1" "$(tilde "$path")")"; done
+  done
+}
+
 list_npx() { find "$HOME/.npm/_npx" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | not_busy | quiet "$DAYS"; }
 
 list_cargo() { # not git/db: a git repository can disappear from the internet
@@ -1391,7 +1504,8 @@ list_app_caches() { # what no other area knows, from 10 MB on
 
 paths() { # what an area would delete, one path a line
   local file="$TMP/list-$1"
-  has_word "$PROJECT_AREAS" "$1" || [ -e "$file" ] || case "$1" in
+  if has_word "$PROJECT_AREAS" "$1" || [ -e "$file" ]; then cat "$file" 2>/dev/null; return; fi
+  case "$1" in
     installer-files) list_installers ;;
     npx) list_npx ;;
     cargo) list_cargo ;;
@@ -1409,7 +1523,9 @@ paths() { # what an area would delete, one path a line
     agent-caches) list_agent_caches ;;
     agent-temp) list_agent_temp ;;
     *) list_editor "$1" ;;
-  esac | fitting "$1" | allowed >"$file"
+  esac | fitting "$1" | allowed >"$file.all"
+  by_security_tools yes <"$file.all" >"$TMP/security-$1"
+  by_security_tools no <"$file.all" >"$file"
   cat "$file" 2>/dev/null
 }
 TOOL_AREAS="uv pip npm go homebrew docker-cache docker-images"
@@ -1594,6 +1710,8 @@ groups() { # the rows of these areas under numbered titles; the numbers stay the
     [ -n "$mine" ] || continue
     out=$(rows $mine | table)
     [ "$kind" != containers ] || [ ! -s "$TMP/docker-off" ] || note="$OFF$YELLOW$(cat "$TMP/docker-off")"
+    # Nothing in it, and nothing to say about it.
+    [ -n "$out$note" ] || continue
     title "$n. $(group_title "$kind")" "$(size_or_dash "$(sum_of any $mine)")" "$note"
     [ -z "$out" ] || echo "$out"
   done
@@ -1821,10 +1939,10 @@ storage_fill() { # storage_fill SEGMENT WIDTH: that many cells of the bar
   cells=$(printf "%${2}s" "")
   [ "$STORAGE_LOOK" = colour ] || { printf '%s' "${cells// /$letter}"; return; }
   case "$1" in
-    # Spaces on a coloured ground need no block characters, so they work without UTF-8 too.
+    # Blocks, so that the bar is still there when it is copied as text. Without UTF-8: spaces on a coloured ground.
     purgeable) if storage_utf8; then letter="▒"; fi ;;
     free) if storage_utf8; then letter="░"; fi ;;
-    *) printf '\033[48;5;%sm%s\033[0m' "$colour" "$cells"; return ;;
+    *) if storage_utf8; then letter="█"; else printf '\033[48;5;%sm%s\033[0m' "$colour" "$cells"; return; fi ;;
   esac
   printf '\033[38;5;%sm%s\033[0m' "$colour" "${cells// /$letter}"
 }
@@ -1940,7 +2058,7 @@ storage() {
 }
 
 scan() {
-  local safe named n=0 seconds=8 text="Scanning..."
+  local safe named mb n=0 seconds=8 text="Scanning..."
   safe=$(offered $(names +)); named=$(offered $(names '*'))
   [ -s "$STORAGE_CACHE" ] || { seconds=60; text="Scanning, this time the whole disk too. Up to a minute..."; }
   prepare "$text"
@@ -1962,6 +2080,7 @@ $HOME/Pictures/Screenshots|screenshots|~/Pictures/Screenshots
 END
   list_large >"$TMP/large" &
   wait
+  echo "$(cat "$TMP"/security-* | sort -u | size)|security-tools|left alone: your company may manage them" >"$TMP/keep-security"
   say ""
   [ -z "$BROOM" ] || printf '\n%s%sjanitor%s\n' "$BROOM" "$BOLD" "$OFF"
   groups $safe $named
@@ -1969,11 +2088,16 @@ END
     head -6 "$TMP/large" >"$TMP/largest"
     title "Largest files" "$(human "$(total "$TMP/largest")")"
     large_table 60 <"$TMP/largest"
+    list_duplicates <"$TMP/large" >"$TMP/duplicates"
+    if [ -s "$TMP/duplicates" ]; then
+      title "Likely duplicates" "$(human "$(cut -f1 "$TMP/duplicates" | awk "$MB")")"
+      head -3 "$TMP/duplicates" | duplicates_table 60
+    fi
   fi
-  title "Kept" ""
-  cat "$TMP"/keep-* | plain_table
-  title "Excluded" ""
-  show_excluded <"$TMP/mine"
+  # Not grep -q: it stops at the first line, and cat can then complain that nobody reads the rest.
+  cat "$TMP"/keep-* | grep -v '^0|' >"$TMP/kept"
+  if [ -s "$TMP/kept" ]; then title "Kept" ""; plain_table <"$TMP/kept"; fi
+  if [ -s "$TMP/mine" ] || [ -n "$(excluded_areas)" ]; then title "Excluded" ""; show_excluded <"$TMP/mine"; fi
   hidden | sort -u >"$TMP/hidden"
   if [ -s "$TMP/hidden" ]; then
     title "Hidden from me" "" "$OFF${YELLOW}allow it in System Settings, Privacy & Security, Files and Folders"
@@ -1983,31 +2107,34 @@ END
   storage_short "$TMP/storage"
   sources $safe $named
   audit_found $safe $named
-  audit end - 0 "$(human "$(sum_of "" $safe)") safe, $(human "$(sum_of "" $named)") by name"
+  mb=$(sum_of upto $safe)
+  audit end - 0 "$(human "$(sum_of "" $safe)") safe, $(human "$(sum_of "" $named)") by name$([ "$mb" = 0 ] || echo ", up to $(human "$mb") more")"
 }
 
 sources() { # the summary: what each group holds, in three columns that add up to the size in its title
-  local kind area mine safe named tool n=0 all_safe=0 all_named=0 all_tool=0
-  printf '\n%sCan be cleaned%s             %s safe    %s unclear      < at most\n' "$BOLD" "$OFF" "$DOT" "$RING"
+  local kind area mine safe named tool part mark="" all_mark="" n=0 all_safe=0 all_named=0 all_tool=0
+  printf '\n%sCan be cleaned%s             %s safe    %s unclear      %s at most\n' "$BOLD" "$OFF" "$DOT" "$RING" "$DOT"
   for kind in $KINDS; do
     n=$((n + 1)); mine=""; safe=""; named=""
     for area in $(names + "$kind"); do ! has_word "$*" "$area" || safe="$safe $area"; done
     for area in $(names '*' "$kind"); do ! has_word "$*" "$area" || named="$named $area"; done
     mine="$safe $named"
-    # Only a tool knows how much of its share goes, whether it is safe or not.
-    tool=$(sum_of upto $mine)
+    # Of what is safe, but only its tool knows how much of it goes.
+    tool=$(sum_of upto $safe)
+    # The same for what goes only by name: it stays in that column, with a "<".
+    part=$(sum_of upto $named); mark=""; [ "$part" = 0 ] || { mark="< "; all_mark="< "; }
     safe=$(sum_of "" $safe)
-    named=$(($(sum_of "" $named) + $(sum_of blocked $mine)))
+    named=$(($(sum_of "" $named) + part + $(sum_of blocked $mine)))
     [ $((safe + named + tool)) != 0 ] || continue
     all_safe=$((all_safe + safe)); all_named=$((all_named + named)); all_tool=$((all_tool + tool))
-    source_line "$n. $(group_title "$kind")" "$safe" "$named" "$tool"
+    source_line "$n. $(group_title "$kind")" "$safe" "$named" "$tool" "$mark"
   done
-  source_line Total "$all_safe" "$all_named" "$all_tool"
+  source_line Total "$all_safe" "$all_named" "$all_tool" "$all_mark"
 }
-source_line() { # NAME SAFE UNCLEAR AT_MOST, in MB
+source_line() { # NAME SAFE UNCLEAR AT_MOST, in MB, and "< " if UNCLEAR is an upper limit
   local tool
   tool=$(size_or_dash "$4"); [ "$4" = 0 ] || tool="< $tool"
-  printf '  %-20s %10s %12s %14s\n' "$1" "$(size_or_dash "$2")" "$(size_or_dash "$3")" "$tool"
+  printf '  %-20s %10s %12s %14s\n' "$1" "$(size_or_dash "$2")" "$5$(size_or_dash "$3")" "$tool"
 }
 
 only() { # only COMMAND NUMBER ARGUMENT...: that many arguments at most
@@ -2045,12 +2172,30 @@ list() {
     list_group "$(group_at "$area")"; return ;;
   esac
   [ "$area" != large ] || { prepare "Scanning..."; list_large >"$TMP/large"; say ""; large_table <"$TMP/large"; return; }
+  if [ "$area" = duplicates ]; then
+    prepare "Scanning..."
+    list_large | list_duplicates >"$TMP/duplicates"
+    say ""
+    if [ ! -s "$TMP/duplicates" ]; then echo "duplicates: no files over $BIG_MB MB with the same name and size" >&2; return; fi
+    duplicates_table 1000 <"$TMP/duplicates"
+    printf '\nLikely, not certain: only name and size were compared. janitor never deletes them.\nTo compare two of them: shasum -a 256 FILE FILE\n'
+    return
+  fi
+  if [ "$area" = security-tools ]; then
+    prepare "Scanning..."
+    for area in updaters app-caches installer-files agent-caches; do paths "$area" >/dev/null; done
+    cat "$TMP"/security-* | sort -u | each_size | sort -rn >"$TMP/each-security"
+    say ""
+    show_paths <"$TMP/each-security"
+    [ -s "$TMP/each-security" ] || echo "security-tools: nothing there" >&2
+    return
+  fi
   if has_word "$TOOL_AREAS" "$area"; then
     echo "$area is looked after by its own tool. janitor would run: $(command_of "$area")"; return
   fi
   if ! has_word "$(names "")" "$area"; then
     ! has_word "$KINDS" "$area" || { list_group "$area"; return; }
-    echo "janitor list: name an area, a group, or large. All of them: janitor help areas" >&2
+    echo "janitor list: name an area, a group, large, or duplicates. All of them: janitor help areas" >&2
     exit 2
   fi
   prepare "Scanning..."
@@ -2089,7 +2234,11 @@ show_kept() { # the checkouts that stay, and why
 
 show_paths() { # "KB<tab>path" on stdin
   local kb path
-  while IFS=$'\t' read -r kb path; do printf '  %9s   %s\n' "$(human $(((kb * 1024 + 999999) / 1000000)))" "$(tilde "$path")"; done
+  while IFS=$'\t' read -r kb path; do
+    # Below a megabyte in KB. A "<" would look like the one that means "at most".
+    if [ $((kb * 1024)) -lt 1000000 ]; then printf '  %6d KB   %s\n' $((kb * 1024 / 1000)) "$(tilde "$path")"
+    else printf '  %9s   %s\n' "$(human $(((kb * 1024 + 999999) / 1000000)))" "$(tilde "$path")"; fi
+  done
 }
 
 # ---- deleting
@@ -2101,8 +2250,9 @@ mb_of() { # what measuring said about this path
 
 spared() { # excluded after all, seen through symlinks?
   # Of a link only the link goes, so where it leads does not matter.
-  is_excluded "$1" || { [ ! -L "$1" ] && is_excluded "$(real "$1")"; } || return 1
-  skip excluded "$1"
+  if is_excluded "$1" || { [ ! -L "$1" ] && is_excluded "$(real "$1")"; }; then skip excluded "$1"; return; fi
+  [ -z "$(echo "$1" | by_security_tools no)" ] || return 1
+  skip "it belongs to a security tool" "$1"
 }
 
 remove() { # the last checks before something goes
@@ -2196,10 +2346,13 @@ show_area() { # show_area AREA HOW_MANY: name, size and the largest things in it
   local area="$1" mb count remark
   IFS='|' read -r mb _ count remark _ <"$TMP/row-$area"
   printf '\n%s%-22s %9s%s   %s%s\n' "$BOLD" "$area" "$(size_or_dash "$mb")" "$OFF" "$(about "$area" 4)" "${remark:+   $YELLOW$remark$OFF}"
-  if [ -n "$count" ]; then
-    head -"$2" "$TMP/each-$area" | show_paths
-    [ "$count" -le "$2" ] || echo "  $DIM           and $((count - $2)) more: janitor list $area$OFF"
-  else echo "  $DIM           runs: $(command_of "$area")$OFF"; fi
+  show_largest "$area" "$count" "$2"
+}
+
+show_largest() { # show_largest AREA COUNT HOW_MANY: its largest things, or what clears it
+  if [ -z "$2" ]; then echo "  $DIM           runs: $(command_of "$1")$OFF"; return; fi
+  head -"$3" "$TMP/each-$1" | show_paths
+  [ "$2" -le "$3" ] || echo "  $DIM           and $(($2 - $3)) more, together $(human "$(tail -n +"$(($3 + 1))" "$TMP/each-$1" | awk "$MB")"): janitor list $1$OFF"
 }
 
 which() { # which part of an area goes, in words; not the command of that name
@@ -2215,27 +2368,74 @@ which() { # which part of an area goes, in words; not the command of that name
   esac
 }
 
-going() { # the summary before anything goes: what, how much, how old, and how it comes back
-  local area mb count remark state back
-  title "This will go" "$(human "$(sum_of "" "$@")")" "nothing else is touched"
+more_of() { # "up to 5.0 GB more, decided by uv and Docker" for the areas whose tool decides; nothing if there are none
+  local area mb state who="" name last
+  mb=$(sum_of upto "$@")
+  [ "$mb" != 0 ] || return 0
+  for area in "$@"; do
+    IFS='|' read -r name _ _ _ state <"$TMP/row-$area"
+    [ "$state" = upto ] && [ "$name" != 0 ] || continue
+    case "$area" in docker-*) name=Docker ;; homebrew) name=Homebrew ;; *) name=$area ;; esac
+    has_word "$who" "$name" || who="$who $name"
+  done
+  who=${who# }; last=${who##* }
+  [ "$who" = "$last" ] || who="$(echo "${who% *}" | sed 's/ /, /g') and $last"
+  echo "up to $(human "$mb") more, decided by $who"
+}
+amount() { # all of it in words: "21.1 GB, and up to 5.0 GB more, decided by uv"
+  local more
+  more=$(more_of "$@")
+  echo "$(human "$(sum_of "" "$@")")${more:+, and $more}"
+}
+
+will_go() { # one line: what, how much, how old, and how it comes back
+  local area="$1" mb count state back
+  IFS='|' read -r mb _ count _ state <"$TMP/row-$area"
+  [ "$mb" != 0 ] || mb=1
+  back=$(about "$area" 6)
+  case "$back" in GONE*) back="$RED$back$OFF" ;; esac
+  line "$([ "$(about "$area" 3)" = + ] && echo "$DOT" || echo "$RING")" "$area" "$mb" "$(which "$area" "$count"); $back" "" "$state"
+}
+
+going() { # the summary before anything goes
+  local area more
+  more=$(more_of "$@")
+  title "This will go" "$(human "$(sum_of "" "$@")")" "${more:+and $more}"
+  for area in "$@"; do will_go "$area"; done
+}
+
+would_go() { # the same for a dry run, with the largest folders of each area
+  local area count more
+  printf '\n%sDry run: nothing is deleted%s\n' "$BOLD" "$OFF"
+  for area in "$@"; do
+    IFS='|' read -r _ _ count _ _ <"$TMP/row-$area"
+    echo; will_go "$area"; show_largest "$area" "$count" 5
+  done
+  more=$(more_of "$@")
+  title "Would go" "$(human "$(sum_of "" "$@")")" "${more:+and $more}"
+}
+
+staying() { # those of the areas that cannot go now, and why
+  local area mb count remark state rows=""
   for area in "$@"; do
     IFS='|' read -r mb _ count remark state <"$TMP/row-$area"
-    [ "$mb" != 0 ] || [ "${count:-0}" != 0 ] || continue
-    [ "$mb" != 0 ] || mb=1
-    back=$(about "$area" 6)
-    case "$back" in GONE*) back="$RED$back$OFF" ;; esac
-    if [ "$state" = blocked ]; then line " " "$area" "$mb" "${DIM}stays: $remark$OFF"
-    else line "$([ "$(about "$area" 3)" = + ] && echo "$DOT" || echo "$RING")" "$area" "$mb" "$(which "$area" "$count"); $back" "" "$state"; fi
+    [ "$state" = blocked ] || continue
+    case "$remark" in hidden:*) ;; *) [ "$mb" != 0 ] || [ "${count:-0}" != 0 ] || continue; [ "$mb" != 0 ] || mb=1 ;; esac
+    [ -n "$rows" ] || title "Stays for now" ""
+    rows=1
+    line "$RING" "$area" "$mb" "$remark"
   done
+  # Docker areas are empty then, so they have no line above.
+  case " $*" in *" docker-"*) [ ! -s "$TMP/docker-off" ] || printf '\n%s%s%s\n' "$YELLOW" "$(cat "$TMP/docker-off")" "$OFF" ;; esac
 }
 
 ask() { # one question an area; sets APPROVED
-  local area mb count remark state answer all=no
+  local area mb count state answer all=no
   APPROVED=""
   for area in "$@"; do
-    IFS='|' read -r mb _ count remark state <"$TMP/row-$area"
+    IFS='|' read -r mb _ count _ state <"$TMP/row-$area"
     [ "$mb" != 0 ] || [ "${count:-0}" != 0 ] || continue
-    if [ "$state" = blocked ]; then printf '\n%s stays: %s\n' "$area" "$remark"; continue; fi
+    [ "$state" != blocked ] || continue
     if [ "$all" = yes ] && [ "$(about "$area" 3)" = + ]; then APPROVED="$APPROVED $area"; continue; fi
     show_area "$area" 5
     while :; do
@@ -2322,22 +2522,24 @@ clean() {
   look $areas
   wait
   say ""
-  groups $areas
   audit_found $areas
   for area in $(filled $areas); do
     IFS='|' read -r _ _ _ remark state <"$TMP/row-$area"
     [ "$state" != blocked ] || audit skipped "$area" 0 "$remark"
   done
   if [ $dry = yes ]; then
-    for area in $areas; do
-      case "$(cat "$TMP/row-$area")" in "0|$area||"* | "0|$area|0|"*) ;; *) show_area "$area" 100000 ;; esac
-    done
-    going $areas
-    audit end - 0 "dry run"
-    printf '\nNothing was deleted. This is what janitor clean%s would offer.\n' "$args"
+    would_go $(ready $areas)
+    staying $areas
+    audit end - 0 "dry run: $(amount $(ready $areas))"
+    printf '\nTo clear it: janitor clean%s\n' "$args"
     return
   fi
-  if [ $yes = yes ]; then APPROVED=$(ready $areas); going $(filled $areas); else ask $areas; fi
+  if [ $yes = yes ]; then APPROVED=$(ready $areas); going $APPROVED; staying $areas
+  else
+    [ -z "$(ready $areas)" ] || printf '\nThere is %s.\nYou are asked about each area, and once more before anything goes.\n' "$(amount $(ready $areas))"
+    staying $areas
+    ask $areas
+  fi
   if [ -z "${APPROVED// /}" ]; then audit end - 0 "nothing deleted"; printf '\nNothing was deleted.\n'; return; fi
   # Measuring and the questions took a while: look again who works where.
   look_who_works
@@ -2612,7 +2814,7 @@ END
 }
 
 scheduled() { # what macOS starts: look, ask, and only then clear
-  local mode="$1" areas named mb text area open="Open in Terminal" answer
+  local mode="$1" areas named mb text area what open="Open in Terminal" answer
   shift
   named="$*"; areas=$(offered ${*:-$(names +)})
   mkdir -p "$STATE"
@@ -2622,7 +2824,8 @@ scheduled() { # what macOS starts: look, ask, and only then clear
   look $areas; wait
   mb=$(($(sum_of "" $areas) + $(sum_of upto $areas)))
   audit_found $areas
-  date "+%F %H:%M, up to $(human "$mb") to clear" >"$STATE/last-run"
+  what=$(amount $(ready $areas))
+  date "+%F %H:%M, $what to clear" >"$STATE/last-run"
   hidden >"$TMP/hidden"
   text=$(rows $areas | sort -t'|' -k1,1nr | awk -F'|' '($1 > 0 || $3 > 0) && $5 != "blocked"' \
     | while IFS='|' read -r mb area _; do echo "$area: $(human "$mb"), $(about "$area" 6)"; done)
@@ -2634,14 +2837,14 @@ In the background, macOS hides these folders from me: $(sort -u "$TMP/hidden" | 
   # Not worth a window.
   [ "$mb" -ge 100 ] || [ -n "$open" ] || { audit end - 0 "nothing worth clearing"; return 0; }
   if [ "$mode" = scan ]; then
-    audit end - 0 "$(human "$mb") safe"
-    answer=$(window "There are up to $(human "$mb") to clear. To do it, type in the Terminal: janitor clean
+    audit end - 0 "$what to clear"
+    answer=$(window "There is $what to clear. To do it, type in the Terminal: janitor clean
 
 $text" OK ${open:+"$open"})
     [ -z "$open" ] || [ "$answer" != "$open" ] || in_terminal scan
     return 0
   fi
-  answer=$(window "Clear up to $(human "$mb")? This is all that goes, and how it comes back:
+  answer=$(window "Clear $what? This is all that goes, and how it comes back:
 
 $text" "Not now" ${open:+"$open"} Clear)
   if [ -n "$open" ] && [ "$answer" = "$open" ]; then audit end - 0 "opened in the Terminal"; in_terminal clean $named; return; fi
@@ -2667,7 +2870,7 @@ _janitor() {
   if (( CURRENT == 2 )); then compadd $commands; return; fi
   case \$words[2] in
     clean) compadd -- --dry-run --yes $words ;;
-    list) compadd large $words ;;
+    list) compadd large duplicates security-tools $words ;;
     help) compadd areas settings $commands $words ;;
     exclude | include) compadd $words; _files ;;
     schedule) compadd off ;;
@@ -2683,7 +2886,7 @@ _janitor() {
   if [ "\$COMP_CWORD" = 1 ]; then words="$commands"; else
     case "\${COMP_WORDS[1]}" in
       clean) words="--dry-run --yes $words" ;;
-      list) words="large $words" ;;
+      list) words="large duplicates security-tools $words" ;;
       help) words="areas settings $commands $words" ;;
       exclude | include) words="$words" ;;
       schedule) words="off" ;;
