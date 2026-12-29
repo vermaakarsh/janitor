@@ -624,11 +624,45 @@ mkdir -p "$L/Caches/Homebrew"; mkfile 3m "$L/Caches/Homebrew/again"; touch "$T/b
 "$J" clean --dry-run homebrew >"$T/brew2"; grep -q '• homebrew  *< [0-9]* MB' "$T/brew2" || { echo "FAIL, no number for Homebrew when it gives none"; bad=1; }; rm "$T/brew-fails"
 
 # ---- no projects found: it says so, and how to name the folder. With projects it says nothing.
-N="$T/none"; mkdir -p "$N/Documents/shop"; git init -q "$N/Documents/shop"
+N="$T/none"; mkdir -p "$N/Documents/shop/below"; git init -q "$N/Documents/shop/below"
 HOME="$N" "$J" scan >"$T/none1" 2>/dev/null; HOME="$N" "$J" list idle-packages >"$T/none2" 2>&1; HOME="$N" "$J" list 3 >"$T/none3" 2>&1
 for file in none1 none2 none3; do grep -q "No projects found" "$T/$file" && grep -qF 'JANITOR_ROOTS="$HOME/Documents/my-projects" janitor scan' "$T/$file" || { echo "FAIL, does not say that there are no projects: $file"; bad=1; }; done
-HOME="$N" JANITOR_ROOTS="$N/Documents" "$J" list python 2>&1 | grep -q "No .*projects found" && { echo "FAIL, says there are no projects, but there is one"; bad=1; }
+HOME="$N" JANITOR_ROOTS="$N/Documents/shop" "$J" list python 2>&1 | grep -q "No .*projects found" && { echo "FAIL, says there are no projects, but there is one"; bad=1; }
 "$J" list xcode 2>&1 | grep -q "No projects found" && { echo "FAIL, speaks of projects where it is about something else"; bad=1; }
+
+# ---- projects right in the home folder and in Documents; nothing deeper, no links, nothing excluded
+K2="$T/direct"; mkdir -p "$K2/Documents" "$K2/Desktop"; pro() { git clone -q "$T/origin.git" "$1" 2>/dev/null; mkdir -p "$1/pkg/__pycache__" "$1/target/debug" "$1/node_modules"; touch "$1/target/debug/a.d"; }
+pro "$K2/at home"; pro "$K2/Documents/in-docs"; pro "$K2/Documents/left-alone"; pro "$K2/Documents/deep/er"; pro "$K2/.dotted"; pro "$K2/Desktop/on-desk"; pro "$K2/code"
+mkdir -p "$K2/no-git/target/debug" "$K2/no-git/__pycache__"; touch "$K2/no-git/Cargo.toml"; ln -s "$K2/Documents/deep/er" "$K2/linked"
+mkdir -p "$K2/Documents/in-docs/saved/__pycache__" "$K2/Documents/in-docs/fresh/__pycache__"; touch "$K2/Documents/in-docs/saved/__pycache__/keep.pyc"; git -C "$K2/Documents/in-docs" add -f saved; git -C "$K2/Documents/in-docs" commit -qm saved
+find "$K2" -exec touch -h -t 202001010000 {} +; touch "$K2/Documents/in-docs/fresh/__pycache__/new.pyc"
+HOME="$K2" "$J" exclude "$K2/Documents/left-alone" >/dev/null
+HOME="$K2" "$J" list python >"$T/direct1" 2>&1; HOME="$K2" "$J" list rust >>"$T/direct1" 2>&1
+for want in '~/at home/pkg/__pycache__' '~/Documents/in-docs/pkg/__pycache__' '~/at home/target' '~/Documents/in-docs/target' '~/code/target'; do [ "$(grep -cF -- "$want" "$T/direct1")" = 1 ] || { echo "FAIL, not offered exactly once: $want"; bad=1; }; done
+grep -E 'left-alone|deep|dotted|on-desk|no-git|linked|saved|fresh|No projects' "$T/direct1" && { echo "FAIL, offers what it must leave alone"; bad=1; }
+HOME="$K2" JANITOR_ROOTS="$K2/Documents/deep" "$J" list rust 2>&1 | sed 's/.*  //' | tr '\n' ' ' | grep -qx '~/Documents/deep/er/target ' || { echo "FAIL, JANITOR_ROOTS does not decide alone"; bad=1; }
+HOME="$K2" "$J" clean --yes rust python >/dev/null; gone "$K2/at home/target"; gone "$K2/Documents/in-docs/pkg/__pycache__"; kept "$K2/Documents/in-docs/node_modules"
+kept "$K2/Documents/in-docs/saved/__pycache__/keep.pyc"; kept "$K2/Documents/in-docs/fresh/__pycache__/new.pyc"; kept "$K2/Documents/left-alone/target"; kept "$K2/Documents/deep/er/target"; kept "$K2/no-git/target"; kept "$K2/Desktop/on-desk/target"
+# Documents itself in git is no project, but the one in it is.
+K3="$T/docs-in-git"; mkdir -p "$K3/Documents/notes/__pycache__"; git init -q "$K3/Documents"; echo __pycache__ >"$K3/Documents/.gitignore"; find "$K3" -exec touch -h -t 202001010000 {} +
+HOME="$K3" "$J" list python 2>/dev/null | grep . && { echo "FAIL, takes Documents for a project"; bad=1; }
+
+# ---- a folder that may not be read is neither empty nor "no projects", and nobody waits for it
+B="$T/blocked"; mkdir -p "$B/Documents/GitHub" "$B/Library/Caches/x-updater"; pro "$B/Documents/GitHub/app"; find "$B" -exec touch -h -t 202001010000 {} +
+printf '#!/bin/bash\ncase "$1" in */Documents) [ ! -e "%s/asks" ] || exec sleep 60; echo "ls: $1: Operation not permitted" >&2; exit 1 ;; esac; exec /bin/ls "$@"\n' "$T" >"$T/refuses"; chmod +x "$T/refuses"
+sed "s|^LS=/bin/ls\$|LS='$T/refuses'|" "$J" >"$T/mac-says-no"; chmod +x "$T/mac-says-no"; [ "$(diff "$J" "$T/mac-says-no" | grep -c '^>')" = 1 ] || { echo "FAIL, the stand-in for the refusal is not in place"; bad=1; }
+for words in "list python" "list 3" "clean --dry-run updaters python" "scan" "list large"; do
+  HOME="$B" "$T/mac-says-no" $words >"$T/no" 2>&1 || { echo "FAIL, exit code when Documents is blocked: $words"; bad=1; }
+  grep -q "I may not read ~/Documents, so" "$T/no" && grep -q "Privacy & Security, Files & Folders" "$T/no" || { echo "FAIL, does not say that Documents is blocked: $words"; cat "$T/no"; bad=1; }
+  grep -E "nothing to clear|No projects|not permitted|Full Disk" "$T/no" | grep -v Trash && { echo "FAIL, wrong words when Documents is blocked: $words"; bad=1; }
+done
+HOME="$B" "$T/mac-says-no" clean --dry-run updaters python 2>&1 | grep -q '• updaters' || { echo "FAIL, does not go on with the rest"; bad=1; }
+HOME="$B" "$J" list python 2>&1 | grep -q 'GitHub/app/pkg/__pycache__' || { echo "FAIL, does not find the project once it may read Documents"; bad=1; }
+chmod 000 "$B/Documents"; HOME="$B" "$J" list python >"$T/rights" 2>&1; chmod 755 "$B/Documents"; grep -q "I may not read ~/Documents" "$T/rights" && grep -q "rights of the folder" "$T/rights" || { echo "FAIL, does not tell missing rights from macOS"; bad=1; }
+# A scheduled run never waits for an answer to a question of macOS, and writes down what it skipped.
+touch "$T/asks"; rm -f "$T/click"; from=$(date +%s); HOME="$B" "$T/mac-says-no" scheduled clean updaters python; rm "$T/asks"
+[ $(($(date +%s) - from)) -lt 30 ] || { echo "FAIL, a scheduled run waited for macOS"; bad=1; }
+grep -q "skipped.*may not be read: $B/Documents" "$B/.local/state/janitor/audit.tsv" || { echo "FAIL, the log does not say that Documents was skipped"; bad=1; }
 
 # ---- many caches: several at once, each with its checks; those in a virtual environment stay, whatever its name
 M="$G/many"; git clone -q "$T/origin.git" "$M" 2>/dev/null; mkdir -p "$M/tools/env/lib/a/__pycache__" "$M/venv/lib/a/__pycache__" "$M/tracked/__pycache__"; touch "$M/tools/env/pyvenv.cfg" "$M/tracked/__pycache__/saved.pyc"
