@@ -881,7 +881,7 @@ find_folders() {
       find "${start[@]}" -maxdepth 7 -name '*[[:cntrl:]]*' -prune -o ${skip[@]+"${skip[@]}"} \( -name .git -o -type d \( -name node_modules \
         -o -name .venv -o -name target -o -name test-results -o -name playwright-report \
         -o -name .mypy_cache -o -name .ruff_cache -o -name .pytest_cache -o -name .tox -o -name .nox \
-        -o -name __pycache__ \) \) -prune -print -o -type d -name coverage -print
+        -o -name __pycache__ \) \) -prune -print -o -type d -name coverage -print -o -type f -name pyvenv.cfg -print
     ) >"$TMP/walk-$i" 2>/dev/null &
   done
   wait
@@ -908,6 +908,17 @@ find_checkouts() { # folder<TAB>its git folder<TAB>main, worktree or submodule
     fi
     [ -d "$gitdir" ] && printf '%s\t%s\t%s\n' "$top" "$gitdir" "$kind"
   done
+}
+
+no_projects() { # says so when there is no project in the folders that were looked at; else nothing
+  [ -e "$TMP/checkouts-all" ] && ! grep -q '	main$' "$TMP/checkouts-all" || return 0
+  if [ -n "${JANITOR_ROOTS:-}" ]; then
+    printf '\n%sNo git projects found%s in JANITOR_ROOTS: %s\n' "$YELLOW" "$OFF" "$(plain "$JANITOR_ROOTS")"
+  else
+    printf '\n%sNo projects found%s in the usual folders, such as ~/code or ~/Documents/GitHub.\n' "$YELLOW" "$OFF"
+  fi
+  printf 'If yours are somewhere else, name the folder that holds them, several with ":" between them:\n'
+  printf '  JANITOR_ROOTS="$HOME/Documents/my-projects" janitor scan\n'
 }
 
 named() { grep -E "/($1)\$" "$TMP/found"; }
@@ -1201,8 +1212,10 @@ look_projects() { # writes list-AREA for the project areas among its arguments
         | while IFS= read -r path; do
           [ "${path##*/}" != target ] || [ -e "${path%/*}/Cargo.toml" ] && echo "$path"
         done | owned >"$OWNED"
+      # What lies in a virtual environment belongs to its packages. Whatever its name, it holds a pyvenv.cfg.
+      grep '/pyvenv\.cfg$' "$TMP/found" | sed 's|/[^/]*$||' >"$TMP/environments"
       # A program works in the project itself, not in its build folder.
-      ignored | quiet "$DAYS" | not_busy parent >"$TMP/builds"
+      ignored | outside "$TMP/environments" | quiet "$DAYS" | not_busy parent >"$TMP/builds"
       fitting python <"$TMP/builds" | in_parallel only_packages >"$TMP/list-python"
       for area in rust reports; do fitting "$area" <"$TMP/builds" | in_parallel is_plain_build >"$TMP/list-$area"; done
     ) &
@@ -1548,6 +1561,18 @@ docker_mb() { # what Docker says it can free of one kind
       print int(u ~ /^GB/ ? n * 1000 : u ~ /^MB/ ? n : u ~ /^TB/ ? n * 1000000 : 0) }' "$TMP/docker"
 }
 
+homebrew_mb() { # what Homebrew itself says it would free; fails if it does not say
+  local said
+  have brew || return 1
+  said=$(HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ENV_HINTS=1 HOMEBREW_NO_ANALYTICS=1 \
+    /usr/bin/perl -e 'alarm 30; exec @ARGV or exit 127' "$(type -P brew)" cleanup -s -n 2>/dev/null) || return 1
+  # Without that line there is nothing to free.
+  echo "$said" | LC_ALL=C awk '
+    match($0, /free approximately [0-9.]+ ?[KMGT]?B/) { s = substr($0, RSTART + 19, RLENGTH - 19); n = s + 0
+      mb = s ~ /TB/ ? n * 1000000 : s ~ /GB/ ? n * 1000 : s ~ /MB/ ? n : s ~ /KB/ ? n / 1000 : n / 1000000 }
+    END { print int(mb + 0.999) }'
+}
+
 measure() { # area -> "MB|area|number of folders|remark|state"
   local area="$1" mb=0 count="" remark="" state="" why
   case "$area" in
@@ -1559,7 +1584,7 @@ measure() { # area -> "MB|area|number of folders|remark|state"
     pip) mb=$(echo "$LIB/Caches/pip" | size) ;;
     npm) mb=$(printf '%s\n' "$HOME/.npm/_cacache" "$LIB/Caches/node-gyp" | size) ;;
     go) ! have go || mb=$(go env GOCACHE GOMODCACHE 2>/dev/null | size) ;;
-    homebrew) mb=$(echo "$LIB/Caches/Homebrew" | size); remark="Homebrew clears only old downloads and versions"; state=upto ;;
+    homebrew) mb=$(homebrew_mb) || mb=$(echo "$LIB/Caches/Homebrew" | size); remark="Homebrew clears only old downloads and versions"; state=upto ;;
     docker-cache) mb=$(docker_mb 'Build Cache'); state=upto ;;
     docker-images) mb=$(docker_mb Images); state=upto ;;
     *)
@@ -2084,6 +2109,7 @@ END
   say ""
   [ -z "$BROOM" ] || printf '\n%s%sjanitor%s\n' "$BROOM" "$BOLD" "$OFF"
   groups $safe $named
+  no_projects
   if [ -s "$TMP/large" ]; then
     head -6 "$TMP/large" >"$TMP/largest"
     title "Largest files" "$(human "$(total "$TMP/largest")")"
@@ -2205,6 +2231,7 @@ list() {
   show_paths <"$TMP/each-$area"
   why=$(obstacle "$area")
   [ -s "$TMP/each-$area" ] || echo "$area: nothing to clear${why:+. $why}" >&2
+  no_projects >&2
   [ "$area" != worktrees ] || show_kept
 }
 
@@ -2223,6 +2250,7 @@ list_group() { # the areas of a group that hold something, each with all its fol
     case "$why" in hidden:*) echo "$area: $why" >&2 ;; esac
   done
   ! has_word "$areas" worktrees || show_kept
+  no_projects >&2
 }
 
 show_kept() { # the checkouts that stay, and why
@@ -2298,7 +2326,10 @@ run_tool() { # run_tool AREA: the tool clears it; shows the last line of what it
   local command status
   command=$(command_of "$1")
   have "${command%% *}" || { skip "${command%% *} is not installed" "$1" >&2; return; }
-  $command 2>/dev/null | tail -1; status=${PIPESTATUS[0]}
+  say "Clearing $1..."
+  $command >"$TMP/said" 2>/dev/null; status=$?
+  say ""
+  tail -1 "$TMP/said"
   if [ "$status" = 0 ]; then audit ran "$1" 0 "$command"; else skip "'$command' failed" "$1" >&2; fi
 }
 
@@ -2338,8 +2369,25 @@ clean_area() {
     installer-files)
       approved installer-files | while IFS= read -r path; do to_trash "$path"; done
       [ ! -s "$TMP/list-installer-files" ] || echo "  moved to the Trash. To free the space: janitor clean trash" ;;
-    *) approved "$area" | while IFS= read -r path; do remove "$path"; done ;;
+    *) approved "$area" >"$TMP/approved"; clear_paths "$area" ;;
   esac
+}
+
+clear_paths() { # clears the folders in $TMP/approved and says how far it is
+  local area="$1" all done=0 step=40 path
+  all=$(wc -l <"$TMP/approved" | tr -d ' ')
+  while [ "$done" -lt "$all" ]; do
+    say "Clearing $area: $done of $all..."
+    tail -n +"$((done + 1))" "$TMP/approved" | head -"$step" >"$TMP/step"
+    # Every folder still gets all its checks right before it goes. These areas never hold one folder inside another.
+    case "$area" in
+      python | idle-packages | worktree-packages) in_parallel remove <"$TMP/step" ;;
+      *) while IFS= read -r path; do remove "$path"; done <"$TMP/step" ;;
+    esac >"$TMP/said"
+    say ""
+    cat "$TMP/said"
+    done=$((done + step))
+  done
 }
 
 show_area() { # show_area AREA HOW_MANY: name, size and the largest things in it
@@ -2530,6 +2578,7 @@ clean() {
   if [ $dry = yes ]; then
     would_go $(ready $areas)
     staying $areas
+    no_projects
     audit end - 0 "dry run: $(amount $(ready $areas))"
     printf '\nTo clear it: janitor clean%s\n' "$args"
     return

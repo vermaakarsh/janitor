@@ -23,6 +23,8 @@ done
 echo 'case "$*" in "cache size"*) echo 5368709120 ;; esac' >>"$T/bin/uv"
 echo 'case "$*" in "env "*) echo "$HOME/Library/Caches/go-build" ;; esac' >>"$T/bin/go"
 echo 'case "$*" in "system df"*) printf "Images|2.5GB (7%%)\nBuild Cache|1.5GB\n" ;; esac' >>"$T/bin/docker"
+# Only what really clears counts as a call, not the question how much it would be.
+printf '#!/bin/bash\ncase "$*" in *" -n") [ ! -e "%s/brew-fails" ] || exit 1; echo "==> This operation would free approximately 1.8GB of disk space."; exit ;; esac\necho "brew $*" >>"%s/calls"; echo "cwd $PWD" >>"%s/calls"\n' "$T" "$T" "$T" >"$T/bin/brew"
 # The person at the window clicks what the file "click" says, if there is such a button.
 echo 'for button in "$@"; do [ "$button" != "$(cat "'"$T"'/click" 2>/dev/null)" ] || echo "$button"; done' >>"$T/bin/osascript"
 # Tools of the same name that must not be used: only the ones of macOS may decide what is deleted.
@@ -252,9 +254,12 @@ kill -0 "$busy" || { echo "FAIL, the program that keeps wt-busy in use has ended
 printf 'a\na\nn\n' | "$J" clean packages trash >/dev/null; kept "$HOME/.npm/_npx/idle"
 printf 'a\na\nn\nn\n' | "$J" clean packages trash >/dev/null; kept "$HOME/.npm/_npx/idle"
 grep -E 'prune|clean|purge' "$T/calls" && { echo "FAIL, cleared without the last yes"; bad=1; }
-printf 'a\na\nn\ny\n' | "$J" clean packages trash >/dev/null
+# The same program, but it does not see the Go and Rust tools that may really run on this Mac, in an editor for example.
+perl -pe 'print "ps() { /bin/ps \"\$@\" | /usr/bin/grep -vE \"(^|/)(go|gopls|cargo|rustc|rust-analyzer)( |\\\$)\"; }\n" if /^# Other tools come from PATH/' "$J" >"$T/alone"; chmod +x "$T/alone"
+[ "$(diff "$J" "$T/alone" | grep -c '^>')" = 1 ] || { echo "FAIL, the stand-in for ps is not in place"; bad=1; }
+printf 'a\na\nn\ny\n' | "$T/alone" clean packages trash >/dev/null
 gone "$HOME/.npm/_npx/idle"; kept "$HOME/.npm/_npx/runs"; gone "$L/Caches/node-gyp"; kept "$HOME/.cargo/bin"
-ps -axo comm= | grep -qE '(^|/)(cargo|rustc|rust-analyzer)$' || gone "$HOME/.cargo/registry/src"
+gone "$HOME/.cargo/registry/src"
 for call in "uv cache prune" "go clean -cache" "npm cache clean" "brew cleanup" "python3 -I -m pip"; do
   grep -q "^$call" "$T/calls" || { echo "FAIL, not called: $call"; bad=1; }
 done
@@ -560,9 +565,9 @@ slip "list 0" "no group 0"; slip "list 99" "no group 99"; slip "list nothing" "a
 "$J" help agents | grep -q "agent-temp" || { echo "FAIL, help agents does not name the areas"; bad=1; }
 # A tool that fails or is not there is not logged as done.
 mkdir "$T/fails"; printf '#!/bin/bash\n[ "$1" = env ] && echo "%s"; exit 3\n' "$L/Caches/go-build" >"$T/fails/go"; chmod +x "$T/fails/go"; mkfile 2m "$L/Caches/go-build/again" 2>/dev/null || { mkdir -p "$L/Caches/go-build"; mkfile 2m "$L/Caches/go-build/again"; }
-if ! ps -axo comm= | grep -qE '(^|/)(go|gopls)$'; then
-  PATH="$T/fails:$PATH" "$J" clean --yes go >/dev/null 2>&1; "$J" log 1 | grep -q "skipped .*go clean -cache -modcache' failed" || { echo "FAIL, the log does not say that a tool failed"; bad=1; }
-fi
+{
+  PATH="$T/fails:$PATH" "$T/alone" clean --yes go >/dev/null 2>&1; "$J" log 1 | grep -q "skipped .*go clean -cache -modcache' failed" || { echo "FAIL, the log does not say that a tool failed"; bad=1; }
+}
 
 # A group by name and by number shows the same, area by area.
 "$J" list git >"$T/by-name" 2>&1; "$J" list 4 >"$T/by-number" 2>&1; [ -s "$T/by-name" ] && cmp "$T/by-name" "$T/by-number" || { echo "FAIL, list git and list 4 differ"; bad=1; }
@@ -608,6 +613,31 @@ kept "$L/Caches/drata-agent-updater"; kept "$L/Caches/com.drata.agent.ShipIt"; k
 kept "$L/Application Support/Caches/jumpcloud-updater"; kept "$L/Caches/io.tailscale.ipn.macsys/x"; kept "$D/Tailscale-1.2.3-macos.pkg"
 gone "$L/Caches/com.dratatouille.ShipIt"; gone "$L/Caches/kitchensanta-updater"; gone "$L/Caches/lulubelle-updater"
 "$J" help security-tools | grep -q "CrowdStrike" || { echo "FAIL, help does not name the security tools"; bad=1; }
+
+# ---- a Go tool that runs keeps Go's caches
+(cd "$T" && exec -a "$T/gopls" sleep 60) >/dev/null 2>&1 & gopls=$!; disown "$gopls"; sleep 1
+"$J" clean --dry-run go 2>/dev/null | grep -q "go or gopls is running" || { echo "FAIL, does not see that gopls is running"; bad=1; }; kill "$gopls"
+
+# ---- Homebrew's own number, and the size of its downloads when it gives none
+"$J" clean --dry-run homebrew >"$T/brew1"; grep -q '• homebrew  *< 1.8 GB' "$T/brew1" || { echo "FAIL, not Homebrew's own number"; bad=1; }
+mkdir -p "$L/Caches/Homebrew"; mkfile 3m "$L/Caches/Homebrew/again"; touch "$T/brew-fails"
+"$J" clean --dry-run homebrew >"$T/brew2"; grep -q '• homebrew  *< [0-9]* MB' "$T/brew2" || { echo "FAIL, no number for Homebrew when it gives none"; bad=1; }; rm "$T/brew-fails"
+
+# ---- no projects found: it says so, and how to name the folder. With projects it says nothing.
+N="$T/none"; mkdir -p "$N/Documents/shop"; git init -q "$N/Documents/shop"
+HOME="$N" "$J" scan >"$T/none1" 2>/dev/null; HOME="$N" "$J" list idle-packages >"$T/none2" 2>&1; HOME="$N" "$J" list 3 >"$T/none3" 2>&1
+for file in none1 none2 none3; do grep -q "No projects found" "$T/$file" && grep -qF 'JANITOR_ROOTS="$HOME/Documents/my-projects" janitor scan' "$T/$file" || { echo "FAIL, does not say that there are no projects: $file"; bad=1; }; done
+HOME="$N" JANITOR_ROOTS="$N/Documents" "$J" list python 2>&1 | grep -q "No .*projects found" && { echo "FAIL, says there are no projects, but there is one"; bad=1; }
+"$J" list xcode 2>&1 | grep -q "No projects found" && { echo "FAIL, speaks of projects where it is about something else"; bad=1; }
+
+# ---- many caches: several at once, each with its checks; those in a virtual environment stay, whatever its name
+M="$G/many"; git clone -q "$T/origin.git" "$M" 2>/dev/null; mkdir -p "$M/tools/env/lib/a/__pycache__" "$M/venv/lib/a/__pycache__" "$M/tracked/__pycache__"; touch "$M/tools/env/pyvenv.cfg" "$M/tracked/__pycache__/saved.pyc"
+git -C "$M" add -f tracked/__pycache__; git -C "$M" commit -qm saved; for i in $(seq 90); do mkdir -p "$M/m$i/__pycache__"; done; find "$M" -exec touch -h -t 202001010000 {} +; touch "$M/m7/__pycache__/new"
+env -u NO_COLOR TERM=xterm-256color script -q /dev/null "$J" clean --yes python </dev/null >"$T/progress"
+[ "$(ls -d "$M"/m*/__pycache__ | wc -l | tr -d ' ')" = 1 ] || { echo "FAIL, caches left: $(ls -d "$M"/m*/__pycache__ | wc -l)"; bad=1; }
+kept "$M/m7/__pycache__/new"; kept "$M/tracked/__pycache__/saved.pyc"; kept "$M/tools/env/lib/a/__pycache__"; gone "$M/venv/lib/a/__pycache__"
+grep -q "Clearing python: 40 of" "$T/progress" || { echo "FAIL, does not say how far it is"; bad=1; }
+"$J" clean --yes python 2>&1 | grep -q Clearing && { echo "FAIL, progress went into a file"; bad=1; }
 
 # ---- likely duplicates: same name and size, in different places; only shown
 U="$HOME/Movies/d"; mkdir -p "$U/a" "$U/b" "$U/c" "$D/private/d"
