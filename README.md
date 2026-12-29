@@ -1,4 +1,4 @@
-<img src="assets/icon.svg" width="120" alt="">
+<img src="assets/icon.png" width="160" alt="Janitor, a grumpy black cat holding a broom">
 
 # Janitor
 
