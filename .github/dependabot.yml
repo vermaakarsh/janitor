@@ -1,0 +1,8 @@
+# The tests use one action from outside, pinned to an exact commit. This proposes its new versions.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    target-branch: dev
+    schedule:
+      interval: monthly
