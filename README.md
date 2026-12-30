@@ -57,6 +57,18 @@ things that do not come back, such as chats an editor kept for deleted projects.
 **Update:** `brew update && brew upgrade janitor`<br>
 **Uninstall:** `janitor schedule off`, `brew uninstall janitor`, `brew untap vermaakarsh/janitor`
 
+## Against AI slop, from start to end
+
+Janitor works at the end: it clears what coding agents leave behind on your Mac.
+[entropy](https://github.com/vermaakarsh/entropy) works at the start: it keeps slop out of your code before it is merged.
+
+## About me
+
+I am [Akarsh](https://github.com/vermaakarsh). I build software, and write about architecture, data and AI at
+[vakarsh.in](https://vakarsh.in/). [My other projects](https://github.com/vermaakarsh#projects-and-teaching)
+
+---
+
 This is an early version, tested on Macs with Apple silicon (macOS 15, 26 and 27) but not on Intel.
 
 [How it decides what is safe, and all details](docs/details.md) · [Contributing](CONTRIBUTING.md) ·
