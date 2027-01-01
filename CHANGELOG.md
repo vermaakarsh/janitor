@@ -1,5 +1,22 @@
 # What is new
 
+## 0.9.1
+
+**Please update if you ever clear `agent-temp`.** Version 0.9.0 and older could delete git work that was saved nowhere
+else. Claude keeps a work folder for each session, and a session can put a checkout or a clone in there. If you chose
+`agent-temp`, janitor deleted the folders of old sessions without asking git, and uncommitted changes and commits that
+were never pushed went with them. A plain `janitor clean` never did that, because `agent-temp` goes only by name or
+after its own yes.
+
+- **Session folders with git work stay.** One that holds a repository of its own always stays. One with an extra
+  checkout goes only if the checkout would go by the rules of `worktrees`. In doubt it stays. This is checked in the
+  scan and again right before a folder goes. `janitor list agent-temp` and a clean show which stay, and why.
+- **`idle-packages` also clears folders named `venv`,** if they are virtual environments, by the same rules as `.venv`.
+  Packages inside a virtual environment are no longer offered on their own.
+- **`agent-caches` also clears old usage reports** of Claude Code, in `~/.claude/telemetry`.
+- **Shows the copies of your chats** that the Episodic Memory plugin makes, if there are any. They grow, and some may be
+  the only copy, so janitor never deletes them. To stop them growing, turn the plugin off.
+
 ## 0.9.0
 
 Thanks to the first testers: most of this comes from them.

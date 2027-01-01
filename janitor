@@ -2,7 +2,7 @@
 # janitor: find and clear what coding tools and agents leave behind on this Mac.
 # -p: take no functions and no start-up file from the environment.
 set -u
-VERSION=0.9.0
+VERSION=0.9.1
 
 stop() { echo "janitor: $1" >&2; exit "${2:-1}"; }
 [ "$(/usr/bin/id -u)" != 0 ] || stop "do not run me with sudo: I only clear what is yours"
@@ -84,7 +84,7 @@ containers|docker-images|*|images no container uses|made|pulled again; one you b
 projects|rust|+|Rust build folders|days|built again
 projects|python|+|mypy, ruff, pytest and tox caches, __pycache__|days|made again
 projects|reports|+|test results, coverage reports and screenshots|days|the next test run makes new ones
-projects|idle-packages|*|node_modules and .venv of idle projects|idle|npm install or uv sync brings them back
+projects|idle-packages|*|node_modules, .venv and venv of idle projects|idle|npm install or uv sync brings them back
 git|worktrees|*|extra checkouts that hold nothing of their own|days|the branches stay
 git|worktree-packages|*|node_modules and .venv inside extra checkouts|days|npm install or uv sync brings them back
 ides|jetbrains|+|builds, caches and logs of older JetBrains versions|idle|not needed by the newer version
@@ -190,6 +190,7 @@ logs"
 # Holds one folder a project, named after its path.
 PROJECT_LOGS="$LIB/Caches/claude-cli-nodejs"
 AGENT_CACHES="$HOME/.claude/debug
+$HOME/.claude/telemetry
 $PROJECT_LOGS
 $LIB/Logs/Claude
 $HOME/.codex/log
@@ -199,6 +200,9 @@ $HOME/.local/share/opencode/log
 $HOME/.local/state/goose/logs
 $HOME/.cache/amp/logs
 $HOME/.continue/index"
+
+# Copies of chats that the Episodic Memory plugin makes. Agents delete their old chats, so these can be the only ones.
+CHAT_COPIES="$HOME/.config/superpowers/conversation-archive"
 
 # Security, device management, VPN, password managers and backup: a company may manage these, so janitor leaves
 # all of theirs alone. In doubt too: see by_security_tools.
@@ -375,7 +379,7 @@ detail() { # what an area is, for "janitor help AREA"
     rust) echo "Only folders that git ignores, quiet for $DAYS days, in projects no program works in. One with data, keys or notebooks in it stays." ;;
     reports) echo "Folders named test-results, playwright-report or coverage. Only those that git ignores, quiet for $DAYS days, in projects no program works in. One with data, keys or notebooks in it stays, and so does a coverage folder without the report of a coverage tool. Tests that are saved in git are never touched." ;;
     python) echo "Only folders that git ignores, quiet for $DAYS days, in projects no program works in." ;;
-    idle-packages) echo "In your own projects, if nothing changed there for $IDLE_DAYS days and a lock file says what to install. npm install or uv sync brings them back, but not what you installed or changed in them by hand." ;;
+    idle-packages) echo "In your own projects, if nothing changed there for $IDLE_DAYS days and a lock file says what to install. npm install or uv sync brings them back, but not what you installed or changed in them by hand. A folder named venv counts if it is a virtual environment, with a pyvenv.cfg in it." ;;
     worktrees) echo "The extra checkouts that agents make for each task. One goes only if nothing in it is unique: no uncommitted changes, every commit is pushed or on another branch, and of the files git ignores only those that tools make again, such as node_modules or dist. A .env or a local database keeps it. It must be quiet for $DAYS days, unlocked and not in use. Its branch stays. janitor list worktrees also shows the checkouts that stay, and why." ;;
     worktree-packages) echo "The checkout itself stays. Only if a lock file says what to install: npm install or uv sync brings the packages back. What you installed or changed in them by hand does not come back." ;;
     jetbrains | android-studio) echo "What older versions left. The version you use is not touched. Settings, plugins and file history are in old-ide-settings." ;;
@@ -383,8 +387,8 @@ detail() { # what an area is, for "janitor help AREA"
     gone-projects) echo "The project folder no longer exists. If you only moved it, the chats an editor kept for it would be lost." ;;
     old-ide-settings) echo "JetBrains keeps these for ever. Newer versions copied the settings when you first started them." ;;
     agent-versions) echo "Versions that no launcher and no running program uses. $DAYS days old at least." ;;
-    agent-caches) echo "Only caches and logs. Chats, memories, settings and logins of agents are never touched." ;;
-    agent-temp) echo "Scratch folders in $AGENT_TMP. A session that you open again would miss its old scratch files." ;;
+    agent-caches) echo "Only caches, logs and old usage reports. Chats, memories, settings and logins of agents are never touched." ;;
+    agent-temp) echo "Scratch folders in $AGENT_TMP. A session that you open again would miss its old scratch files. A session folder stays if it holds a git repository, or an extra checkout that is not safe to clear: see janitor help worktrees. janitor list agent-temp also shows the folders that stay, and why." ;;
     installer-files) echo "Taken only if an app of the same name was put on this Mac after the download. They go to the Trash." ;;
     trash) echo "Cannot be undone. The terminal needs Full Disk Access: System Settings, Privacy & Security." ;;
   esac
@@ -399,7 +403,7 @@ help() {
     areas | groups) help_areas; return ;;
     scan) help_show; help_scan; return ;;
     list) help_show
-      echo "janitor list shows every folder of an area or a group. For worktrees it also shows the checkouts that stay, and why."; return ;;
+      echo "janitor list shows every folder of an area or a group. For worktrees and agent-temp it also shows what stays, and why."; return ;;
     storage) help_show
       echo "janitor storage measures the whole disk, not only what can go. A scan shows the same bar in short."; return ;;
     agents) help_agents; return ;;
@@ -572,11 +576,15 @@ fits() { # fits AREA PATH
   # A line break or tab in a name could make one path look like another.
   case "$path" in *[[:cntrl:]]* | *//* | */./* | */../* | */. | */.. | */) return 1 ;; esac
   case "$path" in "$HOME"/*/* | "$AGENT_TMP"/*/*) ;; *) return 1 ;; esac
+  # Never the copies of chats, nothing in them, and no folder that holds them.
+  case "$path/" in "$CHAT_COPIES"/*) return 1 ;; esac
+  case "$CHAT_COPIES/" in "$path"/*) return 1 ;; esac
   case "$1" in
     rust) [ "$name" = target ] ;;
     python) case "$name" in .mypy_cache | .ruff_cache | .pytest_cache | .tox | .nox | __pycache__) ;; *) return 1 ;; esac ;;
     reports) case "$name" in test-results | playwright-report | coverage) ;; *) return 1 ;; esac ;;
-    idle-packages | worktree-packages) case "$name" in node_modules | .venv) ;; *) return 1 ;; esac ;;
+    idle-packages) case "$name" in node_modules | .venv) ;; venv) is_environment "$path" ;; *) return 1 ;; esac ;;
+    worktree-packages) case "$name" in node_modules | .venv) ;; *) return 1 ;; esac ;;
     worktrees) [ -f "$path/.git" ] ;;
     npm) [ "$path" = "$caches/node-gyp" ] ;;
     npx) below "$path" "$HOME/.npm/_npx" 1 ;;
@@ -627,6 +635,7 @@ fits() { # fits AREA PATH
   esac
 }
 fitting() { local path; while IFS= read -r path; do fits "$1" "$path" && echo "$path"; done; } # fitting AREA
+is_environment() { [ -f "$1/pyvenv.cfg" ] && [ ! -L "$1/pyvenv.cfg" ]; } # "venv" is only a name; this file makes it one
 has_line() { case $'\n'"$1"$'\n' in *$'\n'"$2"$'\n'*) ;; *) return 1 ;; esac; }
 
 changed_lately() { # changed_lately PATH DAYS: also yes when find cannot look everywhere
@@ -929,7 +938,7 @@ find_folders() {
       find "${start[@]}" -maxdepth 7 -name '*[[:cntrl:]]*' -prune -o ${skip[@]+"${skip[@]}"} \( -name .git -o -type d \( -name node_modules \
         -o -name .venv -o -name target -o -name test-results -o -name playwright-report \
         -o -name .mypy_cache -o -name .ruff_cache -o -name .pytest_cache -o -name .tox -o -name .nox \
-        -o -name __pycache__ \) \) -prune -print -o -type d -name coverage -print -o -type f -name pyvenv.cfg -print
+        -o -name __pycache__ \) \) -prune -print -o -type d \( -name coverage -o -name venv \) -print -o -type f -name pyvenv.cfg -print
     ) >"$TMP/walk-$i" 2>/dev/null &
   done
   wait
@@ -980,6 +989,12 @@ owned() { # path -> innermost checkout<TAB>path
   awk -F'\t' -v tops="$TMP/checkouts" '
     BEGIN { while ((getline line < tops) > 0) { split(line, f, "\t"); top[f[1]] } }
     { p = $0; while (sub(/\/[^\/]*$/, "", p) && p != "") if (p in top) { print p "\t" $0; next } }'
+}
+
+not_below() { # drops paths that lie below an entry of the list $1, but not the entry itself
+  awk -v list="$1" '
+    BEGIN { while ((got = (getline l < list)) > 0) top[l]; if (got < 0) exit 1 }
+    { p = $0; while (sub(/\/[^\/]*$/, "", p) && p != "") if (p in top) next; print }'
 }
 
 only_in() { awk -F'\t' -v list="$1" 'BEGIN { while ((getline l < list) > 0) ok[l] } $1 in ok'; }
@@ -1217,6 +1232,41 @@ judge() {
   printf '%s\t%s\n' "$1" "$why"
 }
 
+session_verdict() { # "may go", or why the folder of an old session stays: git work in it may exist nowhere else
+  local dir="$1" list path top at why name known
+  # $2=last: as in verdict.
+  list=$(mktemp "$TMP/session.XXXXXX") && [ -n "$list" ] || { echo "could not be searched in full"; return; }
+  # At any depth, hidden folders too. A bare repository has no .git, but HEAD, objects and refs side by side.
+  find "$dir" \( -iname .git -o -iname HEAD -o -iname objects \) -print0 >"$list" 2>/dev/null \
+    || { echo "could not be searched in full"; return; }
+  while IFS= read -r -d '' path; do
+    top=${path%/*}; at=${top#"$dir"}; at=$(plain "${at#/}"); at=${at:-the folder itself}
+    case "$path" in
+      */.[Gg][Ii][Tt])
+        # A .git folder is a repository of its own. A .git file belongs to an extra checkout, or to something unknown.
+        [ -f "$path" ] && [ ! -L "$path" ] || { echo "holds a git repository: $at"; return; }
+        # Without input of its own, git could read the rest of the list.
+        why=$(verdict "$top" "${2:-}" </dev/null) && [ -n "$why" ] || why="that git cannot read"
+        case "$why" in
+          "may go") ;;
+          "not an extra checkout") echo "holds a git repository: $at"; return ;;
+          *) echo "holds a checkout $why: $at"; return ;;
+        esac ;;
+      *)
+        known=0
+        for name in HEAD objects refs; do [ ! -e "$top/$name" ] || known=$((known + 1)); done
+        # Two are enough: a damaged one may still hold commits.
+        [ "$known" -lt 2 ] || { echo "holds a git repository: $at"; return; } ;;
+    esac
+  done <"$list"
+  echo "may go"
+}
+judge_session() {
+  local why
+  why=$(session_verdict "$1") && [ -n "$why" ] || why="could not be checked"
+  printf '%s\t%s\n' "$1" "$why"
+}
+
 untouched_for() { # untouched_for DAYS FOLDER [all]: no file in it changed. Packages count only with "all".
   local out skip=(-name node_modules -o -name .venv -o)
   [ "${3:-}" != all ] || skip=()
@@ -1247,7 +1297,7 @@ can_reinstall() { # top<TAB>folder lines whose packages are written down in the 
   while IFS=$'\t' read -r top path; do
     parent=${path%/*}
     case "$path" in
-      */.venv) ls "$parent"/{uv.lock,poetry.lock,Pipfile.lock,pdm.lock} 2>/dev/null | grep -q . || continue ;;
+      */.venv | */venv) ls "$parent"/{uv.lock,poetry.lock,Pipfile.lock,pdm.lock} 2>/dev/null | grep -q . || continue ;;
       *) ls {"$parent","$top"}/{package-lock.json,yarn.lock,pnpm-lock.yaml,bun.lock,bun.lockb} 2>/dev/null \
         | grep -q . || continue ;;
     esac
@@ -1293,7 +1343,9 @@ look_projects() { # writes list-AREA for the project areas among its arguments
     (
       OWNED="$TMP/owned-idle"
       quiet_checkouts main "$IDLE_DAYS" >"$TMP/idle"
-      named 'node_modules|\.venv' | owned | only_in "$TMP/idle" | can_reinstall >"$TMP/idle-found"
+      # Packages in a virtual environment belong to it: they go with it or stay with it.
+      grep '/pyvenv\.cfg$' "$TMP/found" | sed 's|/[^/]*$||' >"$TMP/idle-environments"
+      named 'node_modules|\.venv|venv' | not_below "$TMP/idle-environments" | owned | only_in "$TMP/idle" | can_reinstall >"$TMP/idle-found"
       cut -f1 "$TMP/idle-found" | sort -u | in_parallel is_untouched >"$TMP/untouched"
       only_in "$TMP/untouched" <"$TMP/idle-found" >"$OWNED"
       ignored | fitting idle-packages | in_parallel only_packages >"$TMP/list-idle-packages"
@@ -1482,9 +1534,11 @@ list_agent_caches() { # the folders stay: a running agent may write to them
   done | not_busy | quiet "$DAYS"
 }
 
-list_agent_temp() {
+list_agent_temp() { # those that stay because of git work in them go to kept-agent-temp, with the reason
   find "$AGENT_TMP" -mindepth 2 -maxdepth 2 -type d -mtime "+$DAYS" 2>/dev/null \
-    | not_busy | quiet "$DAYS"
+    | not_busy | quiet "$DAYS" | fitting agent-temp | allowed | in_parallel judge_session >"$TMP/sessions"
+  awk -F'\t' '$2 != "may go"' "$TMP/sessions" >"$TMP/kept-agent-temp"
+  awk -F'\t' '$2 == "may go" {print $1}' "$TMP/sessions"
 }
 
 find_agents() { # name|installed or data only|folders
@@ -2150,6 +2204,7 @@ scan() {
   done <<END
 $HOME/.claude/projects|claude-chats|Claude Code history
 $HOME/.codex/sessions|codex-chats|Codex history
+$CHAT_COPIES|chat-copies|copies of your chats by the Episodic Memory plugin, some maybe the only ones. Grows until you turn that off
 $APPS/Claude/vm_bundles|claude-machine|virtual machine of the Claude app
 $APPS/com.apple.wallpaper/aerials|wallpapers|moving wallpapers that macOS downloaded
 $HOME/.cache/huggingface|huggingface|AI models and data
@@ -2282,7 +2337,7 @@ list() {
   why=$(obstacle "$area")
   if [ ! -s "$TMP/each-$area" ] && [ -z "$(unread "$area")" ]; then echo "$area: nothing to clear${why:+. $why}" >&2; fi
   missing "$area" >&2
-  [ "$area" != worktrees ] || show_kept
+  case "$area" in worktrees | agent-temp) show_kept "$area" ;; esac
 }
 
 list_group() { # the areas of a group that hold something, each with all its folders
@@ -2299,15 +2354,15 @@ list_group() { # the areas of a group that hold something, each with all its fol
     why=$(obstacle "$area")
     case "$why" in hidden:*) echo "$area: $why" >&2 ;; esac
   done
-  ! has_word "$areas" worktrees || show_kept
+  for area in worktrees agent-temp; do ! has_word "$areas" "$area" || show_kept "$area"; done
   missing $areas >&2
 }
 
-show_kept() { # the checkouts that stay, and why
+show_kept() { # show_kept worktrees|agent-temp: the checkouts or session folders that stay, and why
   local path why
-  [ -s "$TMP/kept-worktrees" ] || return 0
+  [ -s "$TMP/kept-$1" ] || return 0
   printf '\nThese stay:\n'
-  sort -t$'\t' -k2 "$TMP/kept-worktrees" | while IFS=$'\t' read -r path why; do printf '  %-46s %s\n' "$why" "$(tilde "$path")"; done
+  sort -t$'\t' -k2 "$TMP/kept-$1" | while IFS=$'\t' read -r path why; do printf '  %-46s %s\n' "$why" "$(tilde "$path")"; done
 }
 
 show_paths() { # "KB<tab>path" on stdin
@@ -2347,6 +2402,9 @@ remove() { # the last checks before something goes
   ! in_use "$path" || { skip "in use now" "$path"; return; }
   if has_word "$PROJECT_AREAS" "$NOW" && ! still_fits "$NOW" "$path"; then skip "$WHY" "$path"; return; fi
   if [ "$(about "$NOW" 5)" = days ] && changed_lately "$path" "$DAYS"; then skip "changed since the scan" "$path"; return; fi
+  if [ "$NOW" = agent-temp ]; then
+    up=$(session_verdict "$path" last) && [ "$up" = "may go" ] || { skip "${up:-could not be checked}" "$path"; return; }
+  fi
   # -x: never into another disk that is mounted inside.
   if rm -rfx -- "$path" 2>/dev/null; then audit removed "$NOW" "$(mb_of "$path")" "$path"
   else skip "could not remove all of it" "$path"; fi
@@ -2525,6 +2583,8 @@ staying() { # those of the areas that cannot go now, and why
   done
   # Docker areas are empty then, so they have no line above.
   case " $*" in *" docker-"*) [ ! -s "$TMP/docker-off" ] || printf '\n%s%s%s\n' "$YELLOW" "$(cat "$TMP/docker-off")" "$OFF" ;; esac
+  # Work of yours in what was asked for by name: say that it is safe.
+  ! has_word "$*" agent-temp || show_kept agent-temp
   missing "$@"
 }
 

@@ -39,17 +39,25 @@ pushed or on another branch, and git ignores nothing in them but what tools make
 or a local database keeps a checkout, also inside `dist`. One without a branch goes only if a branch has all its
 commits. The branch always stays. `janitor list worktrees` also shows which stay, and why.
 
+**Work folders of old Claude sessions** (`agent-temp`) can hold git work too. One with a repository of its own stays,
+however deep it lies. One with an extra checkout goes only if that checkout would go by the rules above. If the folder
+cannot be searched, or git gives no clear answer, it stays. `janitor list agent-temp` and a clean also show which stay,
+and why. Files outside git are not checked: they are gone for good.
+
 **Virtual environments** keep the caches in them, whatever their name: they belong to its packages.
 
 **Packages** (`node_modules`, `.venv`) go only if a lock file says what to install. What you installed or changed in
-them by hand does not come back.
+them by hand does not come back. In idle projects a folder named `venv` counts as well, if it is a virtual environment,
+with a `pyvenv.cfg` in it.
 
 **Gone for good, so only by name:** `gone-projects` (what editors kept for projects that are gone, chats included),
 `old-ide-settings` (settings and file history of older IDE versions), `cursor-history` (Cursor's snapshots of earlier AI
 edits), `agent-temp` (work files of old Claude sessions) and `trash`.
 
 **Never deleted:** Docker volumes, AI models, screenshots, your documents and code, and what agents keep in their own
-folders: chats, memories, settings and logins.
+folders: chats, memories, settings and logins. Nor the copies of your chats that the Episodic Memory plugin for Claude
+Code makes in `~/.config/superpowers/conversation-archive`. A scan shows them as `chat-copies`: they grow, and some may
+be the only copy of a chat. Turn the plugin off to stop it.
 
 ## Areas
 
