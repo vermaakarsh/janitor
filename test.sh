@@ -405,6 +405,7 @@ sed '/^if \[ -t 1 \]/,$d' "$J" >"$T/library"
     for path in / /etc "$HOME" "$HOME/" "$HOME/Documents" "$HOME/Documents/x" "$HOME/.ssh" "$HOME/.ssh/id" "$LIB" "$LIB/Caches" "$APPS" "$APPS/Claude" \
       "$HOME/.claude" "$HOME/.claude/projects" "$HOME/.claude/projects/p" "$HOME/.codex/sessions" "$HOME/.cargo/bin" "$HOME/.npm" "$HOME/Downloads" "$HOME/Downloads/report.pdf" \
       "$APPS/Cursor/User" "$APPS/Code/User/workspaceStorage" "$LIB/Caches/x-updater/../../Keychains" "$HOME/a/target/.." "$HOME/a//target" "$APPS/Claude/claude-code" \
+      "$HOME/.config/superpowers" "$HOME/.config/superpowers/conversation-archive" "$HOME/.config/superpowers/conversation-archive/p/target" "$HOME/.config/superpowers/conversation-archive/p/node_modules" \
       "$HOME/.local/share/cursor-agent/versions" "$HOME/.Trash" "$LIB/Developer/Xcode/Archives/keep" "$HOME/Documents/a
 /target" "/Volumes/x/target" "" target; do
       ! fits "$area" "$path" || echo "FAIL, $area may delete $path"
@@ -704,6 +705,72 @@ refuses updaters "$Y/Library/Caches/com.drata.agent.ShipIt" "belongs to a securi
 refuses updaters "$Y/Library/Caches/new-updater" "changed since the scan"
 last python "$A2/pkg/__pycache__" >/dev/null; gone "$A2/pkg/__pycache__"; last updaters "$Y/Library/Caches/good-updater" >/dev/null; gone "$Y/Library/Caches/good-updater"
 kill "$inside"; chflags nouchg "$A2/stuck/__pycache__/f"; chmod 755 "$A2/closed/__pycache__/in"
+
+# ---- git work in the folders of old Claude sessions: whatever may exist only there stays, and it says why
+Z="$C/unsaved"; own="$T/own"; git clone -q "$T/origin.git" "$own" 2>/dev/null; mkdir -p "$Z"
+for w in edits unpushed clean gitless late locked; do git -C "$own" worktree add -q "$Z/$w/scratchpad/wt" -b "session-$w"; done
+echo mine >>"$Z/edits/scratchpad/wt/Cargo.toml"; git -C "$Z/unpushed/scratchpad/wt" commit -q --allow-empty -m "only here"; git -C "$own" worktree lock "$Z/locked/scratchpad/wt"
+git clone -q "$T/origin.git" "$Z/clone/a/b/repo" 2>/dev/null; git clone -q "$T/origin.git" "$Z/hidden/.x/.y/repo" 2>/dev/null; git clone -q "$T/origin.git" "$Z/itself" 2>/dev/null
+git init -q --bare "$Z/bare/store"; git init -q --bare "$Z/damaged/store"; rm "$Z/damaged/store/HEAD"
+# A checkout whose repository is gone, and a .git file that belongs to no extra checkout.
+echo "gitdir: $T/nowhere/.git/worktrees/wt" >"$Z/gitless/scratchpad/wt/.git"; git init -q --separate-git-dir "$T/apart-git" "$Z/separate/repo"
+mkdir -p "$Z/plain/scratchpad/objects" "$Z/plain/.hidden"; echo notes >"$Z/plain/scratchpad/HEAD.txt"
+old() { find "$@" -exec touch -h -t 202001010000 {} +; }; old "$Z" "$own" "$T/apart-git"
+"$J" list agent-temp >"$T/sessions" 2>&1; "$J" clean --dry-run agent-temp >"$T/sessions-dry" 2>&1; "$J" list agents >"$T/sessions-group" 2>&1
+for file in sessions sessions-dry sessions-group; do
+  while IFS='|' read -r name reason; do
+    sed -n '/^These stay/,$p' "$T/$file" | grep -F -- "$reason" | grep -q "/unsaved/$name\$" || { echo "FAIL, $file does not say why $name stays: $reason"; bad=1; }
+    sed '/^These stay/,$d' "$T/$file" | grep -q "/unsaved/$name\$" && { echo "FAIL, $file offers $name"; bad=1; }
+  done <<END
+edits|holds a checkout with uncommitted changes: scratchpad/wt
+unpushed|holds a checkout with commits that are only on this Mac: 1: scratchpad/wt
+locked|holds a checkout locked: scratchpad/wt
+gitless|holds a checkout that git cannot read: scratchpad/wt
+clone|holds a git repository: a/b/repo
+hidden|holds a git repository: .x/.y/repo
+itself|holds a git repository: the folder itself
+bare|holds a git repository: store
+damaged|holds a git repository: store
+separate|holds a git repository: repo
+END
+  for name in clean plain late; do sed '/^These stay/,$d' "$T/$file" | grep -q "/unsaved/$name\$" || { echo "FAIL, $file does not offer $name"; bad=1; }; done
+done
+# Work that appears while the question waits, with an old date so that only git can tell.
+{ until grep -q "Clear agent-temp" "$T/wait3" 2>/dev/null; do sleep 0.2; done; echo mine >>"$Z/late/scratchpad/wt/Cargo.toml"; old "$Z/late"; printf 'y\ny\n'; } | "$J" clean agent-temp >"$T/wait3" 2>&1
+grep -q "skipped, changed since the scan: $Z/late" "$T/wait3" || { echo "FAIL, does not say that late was skipped"; cat "$T/wait3"; bad=1; }
+for name in edits unpushed locked gitless late; do kept "$Z/$name/scratchpad/wt/Cargo.toml"; done
+kept "$Z/clone/a/b/repo/.git"; kept "$Z/hidden/.x/.y/repo/.git"; kept "$Z/itself/.git"; kept "$Z/bare/store/HEAD"; kept "$Z/damaged/store/objects"; kept "$Z/separate/repo/.git"
+gone "$Z/clean"; gone "$Z/plain"; git -C "$own" rev-parse -q --verify session-clean >/dev/null || { echo "FAIL, branch of a session lost"; bad=1; }
+# The last look, past every scan; and a folder that cannot be searched.
+refuses agent-temp "$Z/edits" "holds a checkout with uncommitted changes: scratchpad/wt"
+refuses agent-temp "$Z/late" "holds a checkout with uncommitted changes: scratchpad/wt"
+refuses agent-temp "$Z/unpushed" "holds a checkout with commits that are only on this Mac: 1"
+refuses agent-temp "$Z/clone" "holds a git repository: a/b/repo"
+refuses agent-temp "$Z/bare" "holds a git repository: store"
+mkdir -p "$Z/shut/in"; chmod 000 "$Z/shut/in"
+HOME="$Y" /bin/bash -c '. "$1"; workspace; session_verdict "$2"' x "$T/library" "$Z/shut" 2>&1 | grep -qx "could not be searched in full" || { echo "FAIL, a folder that cannot be searched may go"; bad=1; }; chmod 755 "$Z/shut/in"
+
+# ---- a folder named venv: only a virtual environment, and by the rules for .venv
+P="$T/environments"; for name in real fake nolock saved inner recent; do
+  git clone -q "$T/origin.git" "$P/code/$name" 2>/dev/null; echo venv >>"$P/code/$name/.git/info/exclude"; mkdir -p "$P/code/$name/venv/lib/a/__pycache__" "$P/code/$name/venv/lib/a/node_modules"
+  [ "$name" = fake ] || touch "$P/code/$name/venv/pyvenv.cfg"; done
+git -C "$P/code/nolock" rm -q uv.lock; git -C "$P/code/nolock" commit -qm "no lock"; git -C "$P/code/saved" add -f venv/pyvenv.cfg; git -C "$P/code/saved" commit -qm saved; git init -q "$P/code/inner/venv/src/mine"
+git -C "$P/code/fake" worktree add -q "$P/code/extra" -b extra-env; mkdir -p "$P/code/extra/venv"; touch "$P/code/extra/venv/pyvenv.cfg"
+old "$P"; touch "$P/code/recent/venv/lib/new.py"
+HOME="$P" "$J" clean --yes python >/dev/null 2>&1; kept "$P/code/real/venv/lib/a/__pycache__"
+HOME="$P" "$J" list idle-packages >"$T/envs" 2>&1; grep -q '~/code/real/venv$' "$T/envs" || { echo "FAIL, venv is not offered:"; cat "$T/envs"; bad=1; }
+grep -qE '(nolock|saved|inner|recent|extra|real)/venv/|(fake|nolock|saved|inner|recent|extra)/venv$' "$T/envs" && { echo "FAIL, offers a venv that must stay:"; cat "$T/envs"; bad=1; }
+HOME="$P" "$J" clean --yes idle-packages worktree-packages >/dev/null 2>&1; gone "$P/code/real/venv"; kept "$P/code/real/Cargo.toml"
+for name in fake nolock saved inner recent extra; do kept "$P/code/$name/venv"; done
+
+# ---- old usage reports of Claude Code go; the copies of chats that a plugin makes are shown, and nothing can clear them
+H="$T/plugin"; R="$H/.config/superpowers/conversation-archive"; mkdir -p "$H/.claude/telemetry" "$R/p" "$H/Library/Caches"; touch "$H/.claude/telemetry/old.json" "$H/.claude/telemetry/new.json"
+git init -q "$R/p"; echo target >"$R/p/.gitignore"; mkdir -p "$R/p/target/debug"; touch "$R/p/Cargo.toml" "$R/p/target/debug/a.d"; mkfile 3m "$R/p/chat.jsonl"; old "$H"; touch "$H/.claude/telemetry/new.json"
+HOME="$H" "$J" scan >"$T/copies" 2>/dev/null; grep -qE '^  ◆ chat-copies +[3-4] MB   copies of your chats by the Episodic Memory plugin' "$T/copies" || { echo "FAIL, does not show the copies of chats"; bad=1; }
+[ "$(grep -c 'chat-copies' "$T/copies")" = 1 ] && grep -qE '^  Total +- +< 2\.5 GB +< 8\.7 GB$' "$T/copies" || { echo "FAIL, the copies of chats count as something to clear:"; tail -4 "$T/copies"; bad=1; }
+all=$("$J" help areas | awk '/^  [•◦]/ {print $2}'); HOME="$H" JANITOR_ROOTS="$R" "$J" clean --yes $all >/dev/null 2>&1; kept "$R/p/chat.jsonl"; kept "$R/p/target/debug/a.d"
+gone "$H/.claude/telemetry/old.json"; kept "$H/.claude/telemetry/new.json"
+mv "$R" "$T/moved"; HOME="$H" "$J" scan 2>/dev/null | grep -q chat-copies && { echo "FAIL, shows copies of chats that are not there"; bad=1; }
 
 # Names that mean something to a shell are only names.
 for name in "a b" "it's" '$(touch started)' '*' '[a]' '-rf' '`id`' 'x;y'; do mkdir -p "$A2/odd/$name/__pycache__"; done; mkdir -p "$A2/odd/a"; touch "$A2/odd/a/keep"; mkdir -p "$A2/odd/line${nl}break/__pycache__"; find "$A2/odd" -exec touch -h -t 202001010000 {} +
